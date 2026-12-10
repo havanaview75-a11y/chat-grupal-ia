@@ -370,6 +370,53 @@ function schedulerTick() {
 }
 setInterval(schedulerTick, 15 * 1000);
 
+
+// ---------- Vigilante de TradingView ----------
+// Si TradingView muestra la ventana de "sesión desconectada" (botón Connect), el gráfico deja de
+// recibir velas. Cada minuto el server la busca y pulsa "Connect". Solo toca ese botón: nunca opera.
+const CDP = 'http://127.0.0.1:9222';
+const RECONNECT_JS = `(() => {
+  const words = ['connect', 'reconnect', 'conectar', 'reconectar'];
+  const boxes = [...document.querySelectorAll('[role="dialog"], [data-dialog-name], [class*="dialog"], [class*="Dialog"], [class*="popup"]')];
+  for (const box of boxes) {
+    if (!box.offsetParent && getComputedStyle(box).position !== 'fixed') continue;
+    const btn = [...box.querySelectorAll('button, [role="button"]')]
+      .find(b => words.includes((b.innerText || b.textContent || '').trim().toLowerCase()));
+    if (btn) { const txt = (box.innerText || '').replace(/\\s+/g, ' ').slice(0, 160); btn.click(); return txt || 'ok'; }
+  }
+  return '';
+})()`;
+function cdpEval(wsUrl, expression) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const t = setTimeout(() => { try { ws.close(); } catch (e) {} reject(new Error('timeout')); }, 8000);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
+    ws.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id !== 1) return;
+      clearTimeout(t); ws.close();
+      resolve(msg.result && msg.result.result ? msg.result.result.value : '');
+    };
+    ws.onerror = () => { clearTimeout(t); reject(new Error('ws')); };
+  });
+}
+let lastReconnect = 0;
+async function tvWatchdog() {
+  if (!tvOn() || typeof WebSocket === 'undefined') return;
+  try {
+    const targets = await (await fetch(CDP + '/json', { signal: AbortSignal.timeout(4000) })).json();
+    for (const tg of targets.filter(x => x.type === 'page' && x.webSocketDebuggerUrl)) {
+      const clicked = await cdpEval(tg.webSocketDebuggerUrl, RECONNECT_JS).catch(() => '');
+      if (clicked && Date.now() - lastReconnect > 10 * 60 * 1000) {
+        lastReconnect = Date.now();
+        push('system', 'TradingView se había desconectado (¿se abrió tu cuenta en otro dispositivo?). Lo reconecté solo.');
+      }
+    }
+  } catch (e) { /* TradingView cerrado o sin puerto de depuración: se intenta en el próximo minuto */ }
+}
+setInterval(tvWatchdog, 60 * 1000);
+setTimeout(tvWatchdog, 5000);
+
 // ---------- HTTP ----------
 function readBody(req) {
   return new Promise((resolve, reject) => {
