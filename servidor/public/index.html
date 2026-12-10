@@ -62,6 +62,13 @@
   .btn.primary{background:var(--accent);color:#fff}
   .btn.ghost{background:#2a3942;color:var(--text)}
   .btn.danger{background:#5c1f27;color:#fff}
+  .srow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;padding-bottom:6px;border-bottom:1px solid #2a3942}
+  .srow input[type=checkbox]{width:22px;height:22px;flex-shrink:0;accent-color:var(--accent)}
+  .card .srow input[type=time]{width:112px;flex-shrink:0}
+  .card .srow .stext{order:5;flex:1 1 100%;min-width:0}
+  .srow .smode{flex:1}
+  .srow .x{background:none;border:none;color:var(--muted);font-size:18px;cursor:pointer;padding:4px}
+  .btn.small{padding:7px 10px;font-size:13px;margin-top:6px}
 </style>
 </head>
 <body>
@@ -127,6 +134,12 @@
       <option value="save">Ahorro: modelo ligero, historial corto (rinde más la semana)</option>
     </select>
     <div class="hint">El documento del equipo siempre se envía completo, así que el trabajo no se pierde en ningún modo.</div>
+    <label>⏰ Mensajes programados (hora de Nueva York, lunes a viernes)</label>
+    <div id="schedList"></div>
+    <button class="btn ghost small" id="schedAdd" type="button">+ Agregar mensaje</button>
+    <div class="hint">A esa hora el server publica el mensaje como si lo escribieras tú, aunque tengas el teléfono apagado. El server y TradingView deben estar encendidos. Cada mensaje activo gasta de tu plan: Simple = 1 respuesta de cada uno (lo más barato), Equipo = unas pocas, Autónomo = ciclo completo con informe.</div>
+    <label>Días sin mercado (no se envía nada)</label>
+    <input id="sSkip" placeholder="2026-12-25, 2027-01-01">
     <label>Máximo de turnos en modo autónomo</label>
     <input id="sMaxAuto" type="number" min="4" max="60" placeholder="24">
     <label>Máximo de turnos en modo equipo</label>
@@ -188,6 +201,7 @@ function bubble(m){
     const tags = (m.done ? '<span class="tag">listo</span>' : '') + (m.approved ? '<span class="tag">aprobado</span>' : '');
     name = `<div class="name ${m.from}">${LABEL[m.from]} <small>· ${m.kind==='report' ? 'Informe final' : esc(shortRole(m.from))}</small>${tags}</div>`;
   }
+  if (m.from === 'me' && m.scheduled) name = '<div class="name" style="color:#7fd8b0">⏰ Programado</div>';
   const note = m.doc ? `<div><span class="docnote" data-doc="1">📄 Actualizó el documento del equipo</span></div>` : '';
   row.innerHTML = `<div class="bubble${m.kind==='report' ? ' report' : ''}">${name}${fmt(m.text)}${note}<span class="time">${hhmm(m.t)}</span></div>`;
   const n = row.querySelector('[data-doc]'); if (n) n.onclick = openDoc;
@@ -282,14 +296,31 @@ function openSettings(){
     $('sQuality').value = S.cfg.quality || 'balanced'; $('sMaxAuto').value = S.cfg.maxTurnsAuto; $('sMaxTeam').value = S.cfg.maxTurnsTeam; $('sExtra').value = S.cfg.extra;
   }
   $('sPin').value = pin;
+  if (S) { renderSched(S.cfg.schedule || []); $('sSkip').value = S.cfg.skipDates || ''; }
   $('settings').classList.add('open');
 }
+function renderSched(list){
+  const box = $('schedList'); box.innerHTML = '';
+  list.forEach(it => {
+    const r = document.createElement('div'); r.className = 'srow';
+    r.innerHTML = '<input type="checkbox"><input type="time"><input class="stext" placeholder="Mensaje"><select class="smode" style="background:#2a3942;border:none;border-radius:6px;padding:8px 4px;color:var(--text);font:inherit;font-size:14px"><option value="simple">Simple</option><option value="team">Equipo</option><option value="auto">Autónomo</option><option value="">Actual</option></select><button class="x" type="button" title="Quitar">✕</button>';
+    r.children[0].checked = !!it.on; r.children[1].value = it.time || ''; r.children[2].value = it.text || ''; r.children[3].value = it.mode || '';
+    r.children[4].onclick = () => r.remove();
+    box.appendChild(r);
+  });
+}
+function readSched(){
+  return [...$('schedList').children].map(r => ({ on: r.children[0].checked, time: r.children[1].value, text: r.children[2].value.trim(), mode: r.children[3].value }))
+    .filter(x => x.time && x.text);
+}
+$('schedAdd').onclick = () => { renderSched(readSched().concat([{ on: true, time: '', text: '', mode: 'simple' }])); };
 $('setBtn').onclick = openSettings;
 $('setClose').onclick = () => $('settings').classList.remove('open');
 $('setSave').onclick = async () => {
   pin = $('sPin').value.trim(); try { localStorage.setItem('eq_pin', pin); } catch(e){}
   await setCfg({ name: $('sName').value, roleClaude: $('sRoleClaude').value, roleGpt: $('sRoleGpt').value,
-                 quality: $('sQuality').value, maxTurnsAuto: $('sMaxAuto').value, maxTurnsTeam: $('sMaxTeam').value, extra: $('sExtra').value });
+                 quality: $('sQuality').value, maxTurnsAuto: $('sMaxAuto').value, maxTurnsTeam: $('sMaxTeam').value, extra: $('sExtra').value,
+                 schedule: S ? readSched() : undefined, skipDates: S ? $('sSkip').value : undefined });
   $('settings').classList.remove('open'); version = 0; poll();
 };
 let clearArmed = false;
