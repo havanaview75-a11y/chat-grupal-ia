@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#202c33">
+<title>Equipo: Claude, ChatGPT y yo</title>
+<style>
+  :root{
+    --bg:#0b141a; --panel:#202c33; --chat:#0b141a; --me:#005c4b; --them:#202c33;
+    --text:#e9edef; --muted:#8696a0; --accent:#00a884; --claude:#e8916a; --gpt:#53bdeb;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;height:100dvh;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .app{display:flex;flex-direction:column;height:100%;height:100dvh;max-width:900px;margin:0 auto}
+  header{display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--panel)}
+  .avatar{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:#2a3942;font-size:18px;flex-shrink:0}
+  header .info{flex:1;min-width:0}
+  header .title{font-weight:600}
+  header .sub{font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  header button{background:none;border:none;color:var(--text);font-size:21px;cursor:pointer;padding:8px;position:relative}
+  .dot{position:absolute;top:6px;right:5px;width:9px;height:9px;border-radius:50%;background:var(--accent);display:none}
+  #chat{flex:1;overflow-y:auto;padding:14px 4%;background-image:radial-gradient(rgba(255,255,255,.025) 1px,transparent 1px);background-size:22px 22px}
+  .row{display:flex;margin:4px 0}
+  .row.me{justify-content:flex-end}
+  .bubble{max-width:82%;padding:6px 9px 18px;border-radius:8px;position:relative;line-height:1.42;font-size:15px;overflow-wrap:anywhere;white-space:pre-wrap}
+  .me .bubble{background:var(--me);border-top-right-radius:0}
+  .them .bubble{background:var(--them);border-top-left-radius:0}
+  .name{font-size:12.5px;font-weight:600;margin-bottom:2px}
+  .name.claude{color:var(--claude)} .name.chatgpt{color:var(--gpt)}
+  .name small{color:var(--muted);font-weight:400}
+  .time{position:absolute;right:8px;bottom:3px;font-size:11px;color:rgba(233,237,239,.6)}
+  .bubble code{background:rgba(0,0,0,.3);padding:1px 4px;border-radius:4px;font-size:13px}
+  .docnote{display:inline-block;margin-top:4px;font-size:12.5px;color:var(--accent);cursor:pointer;text-decoration:underline}
+  .system{text-align:center;margin:10px 0}
+  .system span{background:#182229;color:var(--muted);font-size:12.5px;padding:5px 10px;border-radius:8px;display:inline-block}
+  .error span{color:#f15c6d}
+  footer{background:var(--panel);padding:8px 10px calc(8px + env(safe-area-inset-bottom))}
+  .controls{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:12.5px;color:var(--muted);align-items:center}
+  .chip{border:1px solid #3b4a54;border-radius:16px;padding:5px 11px;cursor:pointer;background:transparent;color:var(--muted);font-size:12.5px}
+  .chip.on{border-color:var(--accent);color:var(--text);background:rgba(0,168,132,.15)}
+  .inputrow{display:flex;gap:8px;align-items:flex-end}
+  textarea{flex:1;resize:none;border:none;outline:none;border-radius:8px;padding:10px 12px;background:#2a3942;color:var(--text);font:inherit;font-size:16px;max-height:140px}
+  .send{width:46px;height:46px;border-radius:50%;border:none;background:var(--accent);color:#fff;font-size:18px;cursor:pointer;flex-shrink:0}
+  .send.stop{background:#f15c6d}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;padding:12px;z-index:10}
+  .modal.open{display:flex}
+  .card{background:var(--panel);border-radius:12px;padding:16px;width:100%;max-width:640px;max-height:92dvh;overflow-y:auto;display:flex;flex-direction:column}
+  .card h2{margin:0 0 10px;font-size:18px}
+  .card label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  .card input,.card textarea{width:100%;background:#2a3942;border:none;border-radius:6px;padding:9px;color:var(--text);font:inherit;font-size:16px}
+  .card textarea{min-height:64px;resize:vertical}
+  #docText{flex:1;min-height:55dvh;font-size:14.5px;line-height:1.45}
+  .hint{font-size:12px;color:var(--muted);margin-top:4px}
+  .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
+  .btn{border:none;border-radius:6px;padding:10px 14px;cursor:pointer;font-weight:600;font-size:14px}
+  .btn.primary{background:var(--accent);color:#fff}
+  .btn.ghost{background:#2a3942;color:var(--text)}
+  .btn.danger{background:#5c1f27;color:#fff}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="avatar">👥</div>
+    <div class="info">
+      <div class="title">Equipo: Claude, ChatGPT y yo</div>
+      <div class="sub" id="status">Claude, ChatGPT, Tú</div>
+    </div>
+    <button title="Documento del equipo" onclick="openDoc()">📄<span class="dot" id="docDot"></span></button>
+    <button title="Ajustes" onclick="openSettings()">⚙️</button>
+  </header>
+
+  <div id="chat"></div>
+
+  <footer>
+    <div class="controls">
+      <button class="chip on" id="chipClaude" onclick="toggleChip('claude')">Claude</button>
+      <button class="chip on" id="chipGpt" onclick="toggleChip('chatgpt')">ChatGPT</button>
+      <button class="chip" id="chipTeam" onclick="toggleTeam()">Modo equipo</button>
+      <span style="font-size:11.5px;width:100%" id="hintLine"></span>
+    </div>
+    <div class="inputrow">
+      <textarea id="input" rows="1" placeholder="Escribe un mensaje"></textarea>
+      <button class="send" id="sendBtn" onclick="onSendClick()">➤</button>
+    </div>
+  </footer>
+</div>
+
+<!-- Documento compartido -->
+<div class="modal" id="docModal">
+  <div class="card">
+    <h2>📄 Documento del equipo</h2>
+    <div class="hint" style="margin:0 0 8px">Lo que el equipo está construyendo. Claude y ChatGPT lo leen siempre y lo actualizan cuando aportan. Tú también puedes editarlo.</div>
+    <textarea id="docText" placeholder="Vacío por ahora. Pídele al equipo que empiece algo: un plan, una lección, un guion, código…"></textarea>
+    <div class="hint" id="docMeta"></div>
+    <div class="btns">
+      <button class="btn ghost" onclick="copyDoc()" id="copyBtn">Copiar</button>
+      <button class="btn ghost" onclick="closeDoc()">Cerrar</button>
+      <button class="btn primary" onclick="saveDocEdit()">Guardar cambios</button>
+    </div>
+  </div>
+</div>
+
+<!-- Ajustes -->
+<div class="modal" id="settings">
+  <div class="card">
+    <h2>Ajustes</h2>
+    <label>Tu nombre en el chat</label>
+    <input id="sName" placeholder="Joany">
+
+    <label>Rol de Claude en el equipo</label>
+    <textarea id="sRoleClaude"></textarea>
+
+    <label>Rol de ChatGPT en el equipo</label>
+    <textarea id="sRoleGpt"></textarea>
+
+    <label>Máximo de turnos seguidos de las IAs en modo equipo</label>
+    <input id="sMaxTurns" type="number" min="2" max="30" placeholder="8">
+
+    <label>Contexto del equipo (opcional)</label>
+    <textarea id="sExtra" placeholder="Ej.: Somos un equipo creando materiales de Geometría para 10.º grado en Miami."></textarea>
+    <label>PIN del servidor (solo si lo configuraste al iniciarlo)</label>
+    <input id="sPin" type="password" autocomplete="off">
+    <div class="hint">Claude responde con tu suscripción de Claude y ChatGPT con tu suscripción de ChatGPT, desde tu PC.</div>
+
+    <div class="btns">
+      <button class="btn danger" onclick="clearAll(this)">Borrar chat y documento</button>
+      <button class="btn ghost" onclick="closeSettings()">Cancelar</button>
+      <button class="btn primary" onclick="saveSettings()">Guardar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+{
+/* ---------- Estado ---------- */
+const store = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v===null? d : JSON.parse(v); }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+};
+const DEFAULT_ROLES = {
+  claude: 'Arquitecto y redactor: organiza el plan, divide el trabajo en partes, redacta y mantiene el documento del equipo limpio y bien estructurado.',
+  chatgpt: 'Generador de ideas y revisor crítico: propone alternativas y ejemplos, detecta errores o huecos, y sugiere mejoras concretas.'
+};
+let cfg = Object.assign({
+  name:'Joany', pin:'',
+  roleClaude: DEFAULT_ROLES.claude, roleGpt: DEFAULT_ROLES.chatgpt, maxTurns:8, extra:''
+}, store.get('gc_cfg', {}));
+let messages = store.get('gc_msgs', []);   // {from, text, t, doc?}
+let doc = store.get('gc_doc', {text:'', by:'', t:0});
+let active = store.get('gc_active', {claude:true, chatgpt:true});
+let team = store.get('gc_team', true);
+let busy = false, stopRequested = false, controller = null;
+
+const AGENTS = {
+  claude:  { label:'Claude',  call: s => callClaude(s), role: ()=>cfg.roleClaude },
+  chatgpt: { label:'ChatGPT', call: s => callOpenAI(s), role: ()=>cfg.roleGpt }
+};
+const other = w => w==='claude' ? 'chatgpt' : 'claude';
+
+/* ---------- UI ---------- */
+const $ = id => document.getElementById(id);
+const chatEl = $('chat'), input = $('input');
+
+function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmt(s){
+  return esc(s)
+    .replace(/```([\s\S]*?)```/g, (m,c)=>'<code>'+c.trim()+'</code>')
+    .replace(/`([^`]+)`/g,'<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');
+}
+function hhmm(t){ return new Date(t).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }
+function shortRole(w){ const r = AGENTS[w].role() || ''; return r.split(/[:.,]/)[0].slice(0,40); }
+
+function render(){
+  chatEl.innerHTML = '';
+  if(!messages.length) addSystem('Equipo creado. Cuéntales qué quieres construir. Leen todo el chat y el 📄 documento del equipo, se reparten el trabajo y te devuelven el turno cuando necesitan tu opinión.');
+  messages.forEach(m => chatEl.appendChild(bubble(m)));
+  scroll();
+  $('chipClaude').classList.toggle('on', active.claude);
+  $('chipGpt').classList.toggle('on', active.chatgpt);
+  $('chipTeam').classList.toggle('on', team);
+  $('chipTeam').textContent = team ? 'Modo equipo: sí' : 'Modo equipo: no';
+  $('hintLine').textContent = team
+    ? 'Trabajan entre ellos y se pasan el turno hasta que te necesiten. @claude o @chatgpt para hablarle a uno.'
+    : 'Cada IA responde una vez. @claude o @chatgpt para hablarle a uno.';
+}
+function bubble(m){
+  if(m.from==='system'){
+    const d = document.createElement('div'); d.className='system'+(m.error?' error':'');
+    d.innerHTML = '<span>'+esc(m.text)+'</span>'; return d;
+  }
+  const row = document.createElement('div');
+  row.className = 'row ' + (m.from==='me' ? 'me' : 'them');
+  const name = m.from==='me' ? '' : `<div class="name ${m.from}">${AGENTS[m.from].label} <small>· ${esc(shortRole(m.from))}</small></div>`;
+  const note = m.doc ? `<div><span class="docnote" data-doc="1">📄 Actualizó el documento del equipo</span></div>` : '';
+  row.innerHTML = `<div class="bubble">${name}${fmt(m.text)}${note}<span class="time">${hhmm(m.t)}</span></div>`;
+  const n = row.querySelector('[data-doc]'); if(n) n.onclick = openDoc;
+  return row;
+}
+function addSystem(text, error){ chatEl.appendChild(bubble({from:'system', text, error})); scroll(); }
+function scroll(){ chatEl.scrollTop = chatEl.scrollHeight; }
+function setStatus(s){ $('status').textContent = s || 'Claude, ChatGPT, Tú'; }
+function push(from, text, extra){
+  const m = Object.assign({from, text, t:Date.now()}, extra||{});
+  messages.push(m); store.set('gc_msgs', messages); chatEl.appendChild(bubble(m)); scroll();
+}
+
+window.toggleChip = who => {
+  active[who] = !active[who];
+  if(!active.claude && !active.chatgpt) active[who] = true;
+  store.set('gc_active', active); render();
+};
+window.toggleTeam = () => { team = !team; store.set('gc_team', team); render(); };
+
+input.addEventListener('keydown', e=>{
+  if(e.key==='Enter' && !e.shiftKey && !('ontouchstart' in window)){ e.preventDefault(); onSendClick(); }
+});
+input.addEventListener('input', ()=>{ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,140)+'px'; });
+
+function setBusy(b){
+  busy = b;
+  const btn = $('sendBtn');
+  btn.classList.toggle('stop', b); btn.textContent = b ? '■' : '➤';
+  if(!b) setStatus();
+}
+
+/* ---------- Flujo del equipo ---------- */
+window.onSendClick = () => {
+  if(busy){ stopRequested = true; if(controller) controller.abort(); return; }
+  const text = input.value.trim();
+  if(!text) return;
+  input.value=''; input.style.height='auto';
+  push('me', text);
+  run(text);
+};
+
+function mentions(text){
+  const t = text.toLowerCase();
+  return { claude: /@claude\b/.test(t), chatgpt: /@(chatgpt|gpt)\b/.test(t),
+           human: new RegExp('@(' + cfg.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '|yo|humano)\\b').test(t) };
+}
+// A quién le pasa el turno una IA: se mira la última mención del final del mensaje
+function handoff(text, from){
+  const tail = text.slice(-260).toLowerCase();
+  const pos = {
+    claude: tail.lastIndexOf('@claude'),
+    chatgpt: Math.max(tail.lastIndexOf('@chatgpt'), tail.lastIndexOf('@gpt')),
+    human: Math.max(tail.lastIndexOf('@'+cfg.name.toLowerCase()), tail.lastIndexOf('@yo'))
+  };
+  let best = null, bp = -1;
+  for(const k in pos) if(pos[k] > bp){ bp = pos[k]; best = k; }
+  if(bp < 0) return null;
+  if(best === from) return null;
+  return best;
+}
+
+async function run(text){
+  setBusy(true); stopRequested = false;
+  try{
+    const m = mentions(text);
+    let first;
+    if(m.claude && !m.chatgpt) first = 'claude';
+    else if(m.chatgpt && !m.claude) first = 'chatgpt';
+    else {
+      const last = [...messages].reverse().find(x => x.from==='claude'||x.from==='chatgpt');
+      first = (last && last.from==='claude') ? 'chatgpt' : 'claude';
+      if(!active[first]) first = other(first);
+    }
+    const onlyOne = (m.claude !== m.chatgpt) || !(active.claude && active.chatgpt);
+
+    if(!team){
+      // Modo simple: cada IA activa (o la mencionada) responde una vez
+      const order = onlyOne ? [first] : [first, other(first)];
+      for(const w of order){ if(stopRequested) break; await speak(w); }
+      return;
+    }
+
+    // Modo equipo: se pasan el turno hasta que te necesiten, digan [listo] o se llegue al máximo
+    let who = first, turns = 0, silentInARow = 0;
+    const max = Math.max(2, +cfg.maxTurns || 8);
+    while(!stopRequested && turns < max){
+      const r = await speak(who);
+      turns++;
+      if(r.error) break;
+      if(r.done){ addSystem('El equipo considera esta parte terminada. Te toca.'); break; }
+      if(r.silent){ silentInARow++; if(silentInARow >= 2) break; }
+      else silentInARow = 0;
+      if(r.next === 'human') break;
+      let next = r.next;
+      if(!next){ if(onlyOne) break; next = other(who); }   // sin mención: le toca al otro
+      if(!active[next]) break;
+      who = next;
+    }
+    if(turns >= max && !stopRequested) addSystem(`Pausa tras ${max} turnos. Escribe algo para que sigan.`);
+  } finally {
+    if(stopRequested) addSystem('Detenido.');
+    setBusy(false); controller = null;
+  }
+}
+
+async function speak(who){
+  const a = AGENTS[who];
+  setStatus(`${a.label} está escribiendo…`);
+  try{
+    controller = new AbortController();
+    let reply = (await a.call(controller.signal)).trim();
+    reply = reply.replace(new RegExp('^\\[?'+a.label+'\\]?\\s*:\\s*','i'), '');
+
+    // Actualización del documento compartido
+    let updated = false;
+    const dm = reply.match(/<documento>([\s\S]*?)(<\/documento>|$)/i);
+    if(dm){
+      doc = {text: dm[1].trim(), by: a.label, t: Date.now()};
+      store.set('gc_doc', doc); updated = true; $('docDot').style.display='block';
+      reply = reply.replace(dm[0], '').trim();
+    }
+    const done = /\[listo\]/i.test(reply);
+    reply = reply.replace(/\[listo\]/ig,'').trim();
+
+    if((!reply || /^\[?silencio\]?\.?$/i.test(reply)) && !updated) return {silent:true};
+    if(/^\[?silencio\]?\.?$/i.test(reply)) reply = '';
+    push(who, reply || '(actualicé el documento)', updated ? {doc:true} : null);
+    return {next: handoff(reply, who), done};
+  }catch(e){
+    if(e.name==='AbortError') return {error:true};
+    addSystem(`${a.label}: ${e.message}`, true);
+    return {error:true};
+  } finally { setStatus(); }
+}
+
+/* ---------- Contexto para cada IA ---------- */
+function systemPrompt(who){
+  const me = AGENTS[who].label, oth = AGENTS[other(who)].label;
+  return `Eres ${me}, miembro de un EQUIPO de trabajo en un chat grupal estilo WhatsApp.
+Integrantes:
+- ${cfg.name}: humano, líder del equipo. Decide prioridades y aprueba.
+- Claude (IA de Anthropic). Rol: ${cfg.roleClaude}
+- ChatGPT (IA de OpenAI). Rol: ${cfg.roleGpt}
+${cfg.extra ? '\nContexto del equipo: ' + cfg.extra + '\n' : ''}
+CÓMO TRABAJA EL EQUIPO
+- Lees TODO el chat. Cada mensaje aparece como "[Nombre]: texto"; los tuyos están marcados con (tú).
+- Aporta desde TU rol. No repitas lo que ya dijo ${oth}: construye encima, corrige, complementa o divide el trabajo ("yo hago X, tú haz Y").
+- Mensajes de chat: naturales y cortos (normalmente 1–5 frases). Lo largo va al documento, no al chat.
+- Si no tienes nada útil que añadir, responde exactamente: [silencio]
+
+DOCUMENTO DEL EQUIPO (lo que están construyendo juntos)
+- Contenido actual:
+<<<
+${doc.text || '(vacío)'}
+>>>
+- Para actualizarlo, incluye al final de tu mensaje el documento COMPLETO nuevo entre <documento> y </documento>. Conserva lo bueno de lo que ya hay y añade o mejora tu parte. Solo inclúyelo si cambias algo.
+
+TURNOS
+- Termina tu mensaje mencionando a quién le toca: @${oth} para que siga, o @${cfg.name} cuando necesiten su decisión, aprobación o información.
+- Cuando la tarea pedida esté terminada, escribe [listo] y resume en una frase para ${cfg.name}.
+- Responde en el idioma que use ${cfg.name}.`;
+}
+
+function buildTurns(who){
+  const turns = [];
+  for(const m of messages){
+    if(m.from==='system') continue;
+    const role = m.from===who ? 'assistant' : 'user';
+    const label = m.from==='me' ? cfg.name : AGENTS[m.from].label;
+    let content = m.text + (m.doc ? '\n(actualizó el documento del equipo)' : '');
+    if(role==='user') content = `[${label}]: ${content}`;
+    const last = turns[turns.length-1];
+    if(last && last.role===role) last.content += '\n\n' + content;
+    else turns.push({role, content});
+  }
+  if(!turns.length || turns[0].role!=='user') turns.unshift({role:'user', content:'(Comienza el chat del equipo)'});
+  if(turns[turns.length-1].role!=='user') turns.push({role:'user', content:'(Te toca. Aporta si tienes algo que sumar.)'});
+  return turns;
+}
+
+/* ---------- Llamadas al servidor de tu PC (usa tus suscripciones) ---------- */
+function promptFor(who){
+  const conv = messages.filter(m => m.from!=='system').slice(-80).map(m => {
+    const label = m.from==='me' ? cfg.name : AGENTS[m.from].label;
+    return `[${label}${m.from===who ? ' (tú)' : ''}]: ${m.text}${m.doc ? ' (actualizó el documento)' : ''}`;
+  }).join('\n\n');
+  return `${systemPrompt(who)}\n\nCONVERSACIÓN DEL GRUPO HASTA AHORA:\n${conv || '(vacía)'}\n\nEscribe ahora tu siguiente mensaje como ${AGENTS[who].label}: solo el mensaje, sin tu nombre delante.`;
+}
+async function ask(who, signal){
+  const res = await fetch('/api/agent', { method:'POST', signal,
+    headers:{'content-type':'application/json'},
+    body: JSON.stringify({ who, prompt: promptFor(who), pin: cfg.pin || '' }) });
+  const data = await res.json().catch(()=> ({}));
+  if(!res.ok) throw new Error(data.error || ('error HTTP '+res.status));
+  return data.text || '';
+}
+const callClaude = signal => ask('claude', signal);
+const callOpenAI = signal => ask('chatgpt', signal);
+
+/* ---------- Documento ---------- */
+window.openDoc = () => {
+  $('docText').value = doc.text;
+  $('docMeta').textContent = doc.t ? `Última edición: ${doc.by} · ${new Date(doc.t).toLocaleString()}` : '';
+  $('docModal').classList.add('open'); $('docDot').style.display='none';
+};
+window.closeDoc = () => $('docModal').classList.remove('open');
+window.saveDocEdit = () => {
+  const t = $('docText').value;
+  if(t !== doc.text){
+    doc = {text:t, by:cfg.name, t:Date.now()}; store.set('gc_doc', doc);
+    push('system', `${cfg.name} editó el documento del equipo.`);
+  }
+  closeDoc();
+};
+window.copyDoc = async () => {
+  try{ await navigator.clipboard.writeText($('docText').value); $('copyBtn').textContent='¡Copiado!'; }
+  catch(e){ $('docText').select(); $('copyBtn').textContent='Selecciona y copia'; }
+  setTimeout(()=>$('copyBtn').textContent='Copiar', 1800);
+};
+
+/* ---------- Ajustes ---------- */
+window.openSettings = () => {
+  $('sName').value=cfg.name; $('sPin').value=cfg.pin||''; $('sMaxTurns').value=cfg.maxTurns;
+  $('sRoleClaude').value=cfg.roleClaude; $('sRoleGpt').value=cfg.roleGpt; $('sExtra').value=cfg.extra;
+  $('settings').classList.add('open');
+};
+window.closeSettings = () => $('settings').classList.remove('open');
+window.saveSettings = () => {
+  cfg = {
+    name: $('sName').value.trim() || 'Yo',
+    pin: $('sPin').value.trim(),
+    roleClaude: $('sRoleClaude').value.trim() || DEFAULT_ROLES.claude,
+    roleGpt: $('sRoleGpt').value.trim() || DEFAULT_ROLES.chatgpt,
+    maxTurns: Math.min(30, Math.max(2, parseInt($('sMaxTurns').value)||8)),
+    extra: $('sExtra').value.trim()
+  };
+  store.set('gc_cfg', cfg); closeSettings(); render();
+};
+window.clearAll = (btn) => {
+  if(!window.__confirmClear){ window.__confirmClear = true; btn.textContent='Toca otra vez para borrar'; setTimeout(()=>{window.__confirmClear=false; btn.textContent='Borrar chat y documento';},3000); return; }
+  messages = []; doc = {text:'', by:'', t:0};
+  store.set('gc_msgs', messages); store.set('gc_doc', doc);
+  window.__confirmClear = false; closeSettings(); render();
+};
+
+render();
+fetch('/api/status').then(r=>r.json()).then(d=>{ if(d.pin && !cfg.pin) setTimeout(openSettings,300); }).catch(()=>addSystem('No encuentro el servidor de tu PC. ¿Está abierta la ventana de Equipo IA?', true));
+}
+</script>
+</body>
+</html>
