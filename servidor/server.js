@@ -24,12 +24,20 @@ const DEFAULT_ROLES = {
   claude: 'Arquitecto y redactor: organiza el plan, reparte el trabajo, redacta y mantiene el documento del equipo claro y bien estructurado.',
   chatgpt: 'Generador de ideas y revisor crítico: propone alternativas y ejemplos, detecta errores o huecos y exige mejoras concretas antes de aprobar.'
 };
+// Mensajes programados (hora de Nueva York, lunes a viernes). Solo "cierre" viene encendido.
+const DEFAULT_SCHEDULE = [
+  { on: false, time: '09:15', text: 'preparación', mode: 'team' },
+  ...['09:30','09:45','10:00','10:15','10:30','10:45','11:00','11:15','11:30']
+     .map(t => ({ on: false, time: t, text: 'revisión', mode: 'simple' })),
+  { on: true, time: '16:05', text: 'cierre', mode: 'auto' }
+];
 let state = {
   version: 1,
   messages: [],                 // {id, from: 'me'|'claude'|'chatgpt'|'system', text, t, doc?, kind?}
   doc: { text: '', by: '', t: 0 },
   cfg: { name: 'Joany', mode: 'auto', roleClaude: DEFAULT_ROLES.claude, roleGpt: DEFAULT_ROLES.chatgpt,
-         maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true }, quality: 'balanced' },
+         maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true }, quality: 'balanced',
+         schedule: DEFAULT_SCHEDULE, skipDates: '2026-12-25, 2027-01-01' },
   running: false,
   status: ''
 };
@@ -229,13 +237,16 @@ async function speak(who, extraInstruction, kind) {
   } finally { setStatus(''); }
 }
 
-async function runLoop(trigger) {
+let modeOverride = '';
+async function runLoop(trigger, mode) {
+  if (mode) modeOverride = mode;
   if (state.running) { wakeAgain = true; return; }
   state.running = true; stopRequested = false; save();
   try {
     do {
       wakeAgain = false;
-      await oneRound(trigger);
+      const m = modeOverride; modeOverride = '';
+      await oneRound(trigger, m);
       trigger = '';
     } while (wakeAgain && !stopRequested);
   } catch (e) {
@@ -246,8 +257,8 @@ async function runLoop(trigger) {
   }
 }
 
-async function oneRound(text) {
-  const c = state.cfg;
+async function oneRound(text, modeOv) {
+  const c = Object.assign({}, state.cfg, modeOv ? { mode: modeOv } : {});
   const active = { claude: c.active.claude && !isExhausted('claude'), chatgpt: c.active.chatgpt && !isExhausted('chatgpt') };
   if (!active.claude && !active.chatgpt) { push('system', 'Los dos agentes están en su límite de uso. Intenta más tarde.', { error: true }); return; }
   const lastHuman = [...state.messages].reverse().find(m => m.from === 'me');
@@ -315,6 +326,35 @@ No uses <documento> ni menciones (@). Sé conciso.`, 'report');
   }
 }
 
+
+// ---------- Programador de mensajes (hora de Nueva York) ----------
+// Publica en el chat, a la hora indicada y de lunes a viernes, el mensaje como si lo escribieras tú.
+// No crea tareas de Windows ni da permisos nuevos a los agentes: vive dentro de este servidor.
+const TZ = 'America/New_York';
+const firedKeys = new Set();
+function nyNow() {
+  const p = {};
+  new Intl.DateTimeFormat('en-US', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' })
+    .formatToParts(new Date()).forEach(x => p[x.type] = x.value);
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}`, weekday: p.weekday };
+}
+function schedulerTick() {
+  const n = nyNow();
+  if (n.weekday === 'Sat' || n.weekday === 'Sun') return;
+  if ((state.cfg.skipDates || '').split(/[\s,;]+/).includes(n.date)) return;
+  (state.cfg.schedule || []).forEach((s, i) => {
+    if (!s.on || s.time !== n.time || !s.text) return;
+    const key = `${n.date} ${n.time} ${i}`;
+    if (firedKeys.has(key)) return;
+    firedKeys.add(key);
+    if (firedKeys.size > 500) firedKeys.delete(firedKeys.values().next().value);
+    push('me', s.text, { scheduled: true });
+    runLoop(s.text, s.mode);
+  });
+}
+setInterval(schedulerTick, 15 * 1000);
+
 // ---------- HTTP ----------
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -371,6 +411,12 @@ const server = http.createServer(async (req, res) => {
       if (b.maxTurnsAuto) c.maxTurnsAuto = Math.min(60, Math.max(4, parseInt(b.maxTurnsAuto) || 24));
       if (typeof b.extra === 'string') c.extra = b.extra.trim();
       if (['max', 'balanced', 'save'].includes(b.quality)) c.quality = b.quality;
+      if (Array.isArray(b.schedule)) c.schedule = b.schedule.slice(0, 40)
+        .filter(x => x && /^([01]\d|2[0-3]):[0-5]\d$/.test(x.time) && String(x.text || '').trim())
+        .map(x => ({ on: !!x.on, time: x.time, text: String(x.text).trim().slice(0, 500),
+                     mode: ['auto', 'team', 'simple'].includes(x.mode) ? x.mode : '' }))
+        .sort((a, b) => a.time.localeCompare(b.time));
+      if (typeof b.skipDates === 'string') c.skipDates = b.skipDates.trim();
       if (b.active && typeof b.active === 'object') {
         c.active = { claude: !!b.active.claude, chatgpt: !!b.active.chatgpt };
         if (!c.active.claude && !c.active.chatgpt) c.active.claude = true;
