@@ -13,13 +13,20 @@ Expand-Archive $zip $tmp -Force
 Copy-Item (Join-Path $tmp 'chat-grupal-ia-main\servidor\*') $dest -Recurse -Force
 
 Write-Host "`n==> Reiniciando el servidor del chat" -ForegroundColor Cyan
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+$ErrorActionPreference = 'Continue'
+$pids = @(Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess)
+$pids += Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
   Where-Object { $_.CommandLine -like '*server.js*' -and $_.CommandLine -notlike '*tradingview*' } |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Start-Sleep 1
+  Select-Object -ExpandProperty ProcessId
+$pids | Sort-Object -Unique | ForEach-Object { & taskkill /PID $_ /T /F 2>$null | Out-Null }
+Start-Sleep 2
+if (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue) {
+  Write-Host "`nNo pude cerrar el servidor viejo: abre PowerShell COMO ADMINISTRADOR y vuelve a pegar el comando." -ForegroundColor Yellow
+} else {
 Start-Process cmd -ArgumentList '/c', "`"$dest\Iniciar Equipo IA.bat`"" -WindowStyle Minimized
-Start-Sleep 3
+Start-Sleep 4
 try {
-  Invoke-RestMethod 'http://127.0.0.1:3000/api/status' -TimeoutSec 5 | Out-Null
+  Invoke-RestMethod 'http://127.0.0.1:3000/api/state' -TimeoutSec 5 | Out-Null
   Write-Host "`nListo: Equipo IA actualizado y funcionando." -ForegroundColor Green
 } catch { Write-Host "`nEl servidor no respondio. Abre C:\equipo-ia\Iniciar Equipo IA.bat y manda una captura." -ForegroundColor Yellow }
+}
