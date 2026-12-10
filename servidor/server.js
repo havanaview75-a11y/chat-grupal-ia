@@ -29,7 +29,7 @@ let state = {
   messages: [],                 // {id, from: 'me'|'claude'|'chatgpt'|'system', text, t, doc?, kind?}
   doc: { text: '', by: '', t: 0 },
   cfg: { name: 'Joany', mode: 'auto', roleClaude: DEFAULT_ROLES.claude, roleGpt: DEFAULT_ROLES.chatgpt,
-         maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true } },
+         maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true }, quality: 'balanced' },
   running: false,
   status: ''
 };
@@ -46,6 +46,20 @@ function push(from, text, extra) {
   state.messages.push(m); save(); return m;
 }
 function setStatus(s) { state.status = s; state.version++; }
+
+// ---------- Calidad vs. consumo ----------
+// max: modelo más potente de Claude y todo el historial. balanced: modelo por defecto del plan,
+// historial reciente (el trabajo vive en el documento, que siempre se envía completo). save: modelo ligero.
+const QUALITY = {
+  max:      { claudeModel: 'opus',   history: 80 },
+  balanced: { claudeModel: '',       history: 30 },
+  save:     { claudeModel: 'sonnet', history: 16 }
+};
+const q = () => QUALITY[state.cfg.quality] || QUALITY.balanced;
+// Agentes que agotaron su límite de uso: no se les vuelve a llamar hasta esa hora.
+const exhaustedUntil = { claude: 0, chatgpt: 0 };
+const isExhausted = w => Date.now() < exhaustedUntil[w];
+const LIMIT_RE = /usage limit|rate limit|limit reached|quota|too many requests|\b429\b|out of credits|límite/i;
 
 // ---------- Ejecutar los CLIs ----------
 let currentAbort = null;
@@ -98,11 +112,12 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 `;
 
 async function askClaude(prompt) {
+  const model = q().claudeModel ? ` --model ${q().claudeModel}` : '';
   if (tvOn()) {
     const allowed = TV_TOOLS.map(t => 'mcp__tradingview__' + t).join(',');
-    return run(`claude -p --tools "" --mcp-config "${TV_CFG}" --strict-mcp-config --allowedTools "${allowed}" --output-format text`, TV_NOTE + prompt);
+    return run(`claude -p${model} --tools "" --mcp-config "${TV_CFG}" --strict-mcp-config --allowedTools "${allowed}" --output-format text`, TV_NOTE + prompt);
   }
-  return run('claude -p --tools "" --output-format text', prompt);
+  return run(`claude -p${model} --tools "" --output-format text`, prompt);
 }
 async function askChatGPT(prompt) {
   const outFile = path.join(WORK, 'gpt-' + Date.now() + '.txt');
@@ -150,11 +165,14 @@ TURNOS
 }
 
 function promptFor(who, extraInstruction) {
-  const conv = state.messages.filter(m => m.from !== 'system').slice(-80).map(m => {
+  const conv = state.messages.filter(m => m.from !== 'system').slice(-q().history).map(m => {
     const label = m.from === 'me' ? state.cfg.name : LABEL[m.from];
     return `[${label}${m.from === who ? ' (tú)' : ''}]: ${m.text}${m.doc ? ' (actualizó el documento)' : ''}`;
   }).join('\n\n');
-  return `${systemPrompt(who)}\n\nCONVERSACIÓN DEL GRUPO HASTA AHORA:\n${conv || '(vacía)'}\n\n${extraInstruction || `Escribe ahora tu siguiente mensaje como ${LABEL[who]}: solo el mensaje, sin tu nombre delante.`}`;
+  const firstHuman = state.messages.find(m => m.from === 'me');
+  const older = firstHuman && !state.messages.filter(m => m.from !== 'system').slice(-q().history).includes(firstHuman)
+    ? `INDICACIÓN ORIGINAL DE ${state.cfg.name}: ${firstHuman.text}\n\n(Mensajes antiguos omitidos; el trabajo completo está en el documento.)\n\n` : '';
+  return `${systemPrompt(who)}\n\n${older}CONVERSACIÓN DEL GRUPO HASTA AHORA:\n${conv || '(vacía)'}\n\n${extraInstruction || `Escribe ahora tu siguiente mensaje como ${LABEL[who]}: solo el mensaje, sin tu nombre delante.`}`;
 }
 
 // ---------- Turnos ----------
@@ -201,6 +219,11 @@ async function speak(who, extraInstruction, kind) {
     return { next: handoff(reply, who), done, approved };
   } catch (e) {
     if (stopRequested) return { error: true };
+    if (LIMIT_RE.test(e.message)) {
+      exhaustedUntil[who] = Date.now() + 60 * 60 * 1000;   // reintenta en 1 hora
+      push('system', `${LABEL[who]} llegó al límite de uso de su plan. El equipo sigue sin ${LABEL[who]} por ahora.`, { error: true });
+      return { error: true, limit: true };
+    }
     push('system', `${LABEL[who]}: ${e.message}`, { error: true });
     return { error: true };
   } finally { setStatus(''); }
@@ -224,7 +247,9 @@ async function runLoop(trigger) {
 }
 
 async function oneRound(text) {
-  const c = state.cfg, active = c.active;
+  const c = state.cfg;
+  const active = { claude: c.active.claude && !isExhausted('claude'), chatgpt: c.active.chatgpt && !isExhausted('chatgpt') };
+  if (!active.claude && !active.chatgpt) { push('system', 'Los dos agentes están en su límite de uso. Intenta más tarde.', { error: true }); return; }
   const lastHuman = [...state.messages].reverse().find(m => m.from === 'me');
   const m = mentions(text || (lastHuman ? lastHuman.text : ''));
   let first;
@@ -232,7 +257,7 @@ async function oneRound(text) {
   else if (m.chatgpt && !m.claude) first = 'chatgpt';
   else first = active.claude ? 'claude' : 'chatgpt';
   if (!active[first]) first = other(first);
-  const both = active.claude && active.chatgpt;
+  let both = active.claude && active.chatgpt;
   const onlyOne = (m.claude !== m.chatgpt) || !both;
 
   if (c.mode === 'simple') {
@@ -249,6 +274,7 @@ async function oneRound(text) {
   while (!stopRequested && turns < max && !wakeAgain) {
     const r = await speak(who);
     turns++;
+    if (r.error && r.limit && both) { active[who] = false; both = false; who = other(who); pendingReview = false; continue; }
     if (r.error) break;
     if (r.silent) { silentInARow++; if (silentInARow >= 2) break; who = both ? other(who) : who; continue; }
     silentInARow = 0;
@@ -344,6 +370,7 @@ const server = http.createServer(async (req, res) => {
       if (b.maxTurnsTeam) c.maxTurnsTeam = Math.min(30, Math.max(2, parseInt(b.maxTurnsTeam) || 8));
       if (b.maxTurnsAuto) c.maxTurnsAuto = Math.min(60, Math.max(4, parseInt(b.maxTurnsAuto) || 24));
       if (typeof b.extra === 'string') c.extra = b.extra.trim();
+      if (['max', 'balanced', 'save'].includes(b.quality)) c.quality = b.quality;
       if (b.active && typeof b.active === 'object') {
         c.active = { claude: !!b.active.claude, chatgpt: !!b.active.chatgpt };
         if (!c.active.claude && !c.active.chatgpt) c.active.claude = true;
