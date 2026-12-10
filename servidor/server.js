@@ -1,6 +1,7 @@
 // Equipo IA: chat grupal con Claude y ChatGPT usando TUS suscripciones.
 // Claude responde a través de Claude Code (`claude -p`) con tu plan de Claude.
 // ChatGPT responde a través de Codex (`codex exec`) con tu plan de ChatGPT.
+// El equipo trabaja AQUÍ, en el server: puedes cerrar el teléfono y siguen.
 // Sin dependencias: solo Node.js 18 o superior.
 
 const http = require('http');
@@ -11,26 +12,68 @@ const { spawn } = require('child_process');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const PIN = process.env.PIN || '';            // opcional: exige un PIN para usar el chat
-const TIMEOUT_MS = 5 * 60 * 1000;
+const TIMEOUT_MS = 8 * 60 * 1000;
 const WORK = path.join(os.tmpdir(), 'equipo-ia-work');   // carpeta vacía donde corren las IAs
+const DATA_DIR = path.join(__dirname, 'data');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
 fs.mkdirSync(WORK, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });
 
+// ---------- Estado persistente ----------
+const DEFAULT_ROLES = {
+  claude: 'Arquitecto y redactor: organiza el plan, reparte el trabajo, redacta y mantiene el documento del equipo claro y bien estructurado.',
+  chatgpt: 'Generador de ideas y revisor crítico: propone alternativas y ejemplos, detecta errores o huecos y exige mejoras concretas antes de aprobar.'
+};
+let state = {
+  version: 1,
+  messages: [],                 // {id, from: 'me'|'claude'|'chatgpt'|'system', text, t, doc?, kind?}
+  doc: { text: '', by: '', t: 0 },
+  cfg: { name: 'Joany', mode: 'auto', roleClaude: DEFAULT_ROLES.claude, roleGpt: DEFAULT_ROLES.chatgpt,
+         maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true } },
+  running: false,
+  status: ''
+};
+try {
+  const saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  state = Object.assign(state, saved, { cfg: Object.assign(state.cfg, saved.cfg || {}), running: false, status: '' });
+} catch (e) {}
+function save() {
+  state.version++;
+  try { fs.writeFileSync(STATE_FILE + '.tmp', JSON.stringify(state)); fs.renameSync(STATE_FILE + '.tmp', STATE_FILE); } catch (e) { console.error('No pude guardar:', e.message); }
+}
+function push(from, text, extra) {
+  const m = Object.assign({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), from, text, t: Date.now() }, extra || {});
+  state.messages.push(m); save(); return m;
+}
+function setStatus(s) { state.status = s; state.version++; }
+
+// ---------- Ejecutar los CLIs ----------
+let currentAbort = null;
+let stopRequested = false, wakeAgain = false;
+function killTree(child) {
+  try {
+    if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch (e) { try { child.kill('SIGKILL'); } catch (e2) {} }
+}
 function run(cmd, input, outFile) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, { shell: true, cwd: WORK, windowsHide: true });
-    let out = '', err = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error('tardó demasiado en responder')); }, TIMEOUT_MS);
+    const child = spawn(cmd, { shell: true, cwd: WORK, windowsHide: true, detached: process.platform !== 'win32' });
+    let out = '', err = '', settled = false;
+    const finish = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); currentAbort = null; fn(v); };
+    const timer = setTimeout(() => { killTree(child); finish(reject, new Error('tardó demasiado en responder')); }, TIMEOUT_MS);
+    currentAbort = () => { killTree(child); finish(reject, new Error('detenido')); };
     child.stdout.on('data', d => out += d);
     child.stderr.on('data', d => err += d);
-    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('error', e => finish(reject, e));
     child.on('close', code => {
-      clearTimeout(timer);
       let text = out;
       if (outFile) { try { text = fs.readFileSync(outFile, 'utf8'); fs.unlinkSync(outFile); } catch (e) {} }
       text = (text || '').trim();
-      if (code !== 0 && !text) return reject(new Error((err || 'salió con código ' + code).trim().split('\n').slice(-3).join(' ')));
-      resolve(text);
+      if (code !== 0 && !text) return finish(reject, new Error((err || 'salió con código ' + code).trim().split('\n').slice(-3).join(' ')));
+      finish(resolve, text);
     });
+    child.stdin.on('error', () => {});
     child.stdin.end(input, 'utf8');
   });
 }
@@ -48,15 +91,13 @@ const TV_TOOLS = [
 const tvOn = () => fs.existsSync(TV_CFG);
 const TV_NOTE = `HERRAMIENTAS DE TRADINGVIEW (solo lectura)
 Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del equipo, mediante las herramientas de "tradingview" (${TV_TOOLS.join(', ')}).
-- Cuando la conversación trate del gráfico, del mercado o de una operación, LÉELO con las herramientas antes de opinar: empieza con chart_get_state, luego quote_get, data_get_ohlcv (pocas velas, p. ej. 50) y data_get_study_values para los indicadores.
+- Cuando el trabajo trate del gráfico, del mercado o de una operación, LÉELO con las herramientas antes de opinar: empieza con chart_get_state, luego quote_get, data_get_ohlcv (pocas velas, p. ej. 50) y data_get_study_values para los indicadores.
 - Cita datos concretos (símbolo, temporalidad, precio, valores de indicadores). Nunca inventes números: si una herramienta falla, dilo.
-- No puedes cambiar el gráfico ni operar: solo leer. Las decisiones de trading son del humano.
+- No puedes cambiar el gráfico ni operar: solo leer.
 
 `;
 
 async function askClaude(prompt) {
-  // Usa la sesión iniciada con `claude` (tu plan de Claude). Sin herramientas propias;
-  // si TradingView está configurado, solo puede usar sus herramientas de lectura.
   if (tvOn()) {
     const allowed = TV_TOOLS.map(t => 'mcp__tradingview__' + t).join(',');
     return run(`claude -p --tools "" --mcp-config "${TV_CFG}" --strict-mcp-config --allowedTools "${allowed}" --output-format text`, TV_NOTE + prompt);
@@ -64,48 +105,273 @@ async function askClaude(prompt) {
   return run('claude -p --tools "" --output-format text', prompt);
 }
 async function askChatGPT(prompt) {
-  // Solo lectura y en una carpeta vacía. Usa la sesión iniciada con `codex login` (tu plan de ChatGPT).
-  // TradingView se registra en ~/.codex/config.toml con solo las herramientas de lectura.
   const outFile = path.join(WORK, 'gpt-' + Date.now() + '.txt');
   return run(`codex exec --skip-git-repo-check -s read-only -o "${outFile}" -`, (tvOn() ? TV_NOTE : '') + prompt, outFile);
 }
 
-const busy = { claude: false, chatgpt: false };
+// ---------- Instrucciones del equipo ----------
+const LABEL = { claude: 'Claude', chatgpt: 'ChatGPT' };
+const other = w => w === 'claude' ? 'chatgpt' : 'claude';
+
+function systemPrompt(who) {
+  const c = state.cfg, me = LABEL[who], oth = LABEL[other(who)];
+  const base = `Eres ${me}, miembro de un EQUIPO de trabajo en un chat grupal estilo WhatsApp.
+Integrantes:
+- ${c.name}: humano, líder del equipo. Da las indicaciones y evalúa los resultados.
+- Claude (IA de Anthropic). Rol: ${c.roleClaude}
+- ChatGPT (IA de OpenAI). Rol: ${c.roleGpt}
+${c.extra ? 'Contexto del equipo: ' + c.extra + '\n' : ''}
+CÓMO TRABAJA EL EQUIPO
+- Lees TODO el chat. Cada mensaje aparece como "[Nombre]: texto"; los tuyos están marcados con (tú).
+- Aporta desde TU rol. No repitas lo que ya dijo ${oth}: construye encima, corrige, complementa o reparte el trabajo.
+- Mensajes de chat: naturales y cortos (normalmente 1–5 frases). Lo largo va al documento, no al chat.
+- Si no tienes nada útil que añadir, responde exactamente: [silencio]
+
+DOCUMENTO DEL EQUIPO (lo que están construyendo juntos)
+- Contenido actual:
+<<<
+${state.doc.text || '(vacío)'}
+>>>
+- Para actualizarlo, incluye al final de tu mensaje el documento COMPLETO nuevo entre <documento> y </documento>. Conserva lo bueno de lo que ya hay y añade o mejora tu parte. Solo inclúyelo si cambias algo.
+`;
+  if (c.mode === 'auto') return base + `
+MODO AUTÓNOMO (activo)
+- ${c.name} dio la indicación y NO está disponible: no le hagas preguntas ni le pases el turno. Si falta información, toma la decisión más razonable, anótala como "Supuesto" en el documento y sigue.
+- Trabajen en ciclo hasta entregar un resultado de calidad: 1) planificar y repartir, 2) ejecutar cada uno su parte en el documento, 3) revisar críticamente el trabajo del otro con criterios concretos, 4) corregir.
+- Termina tu mensaje con @${oth} para pasarle el turno.
+- Cuando consideres que TODO lo pedido está terminado y revisado, escribe [listo]. Entonces ${oth} lo revisa: si está de acuerdo escribe [aprobado]; si no, dice exactamente qué falta y siguen trabajando.
+- Sé exigente: no apruebes trabajo incompleto, con errores o que no cumpla la indicación.
+- Responde en el idioma de ${c.name}.`;
+  return base + `
+TURNOS
+- Termina tu mensaje mencionando a quién le toca: @${oth} para que siga, o @${c.name} cuando necesiten su decisión, aprobación o información.
+- Cuando la tarea pedida esté terminada, escribe [listo] y resume en una frase para ${c.name}.
+- Responde en el idioma que use ${c.name}.`;
+}
+
+function promptFor(who, extraInstruction) {
+  const conv = state.messages.filter(m => m.from !== 'system').slice(-80).map(m => {
+    const label = m.from === 'me' ? state.cfg.name : LABEL[m.from];
+    return `[${label}${m.from === who ? ' (tú)' : ''}]: ${m.text}${m.doc ? ' (actualizó el documento)' : ''}`;
+  }).join('\n\n');
+  return `${systemPrompt(who)}\n\nCONVERSACIÓN DEL GRUPO HASTA AHORA:\n${conv || '(vacía)'}\n\n${extraInstruction || `Escribe ahora tu siguiente mensaje como ${LABEL[who]}: solo el mensaje, sin tu nombre delante.`}`;
+}
+
+// ---------- Turnos ----------
+function mentions(text) {
+  const t = text.toLowerCase();
+  return { claude: /@claude\b/.test(t), chatgpt: /@(chatgpt|gpt)\b/.test(t) };
+}
+function handoff(text, from) {
+  const tail = text.slice(-260).toLowerCase();
+  const pos = {
+    claude: tail.lastIndexOf('@claude'),
+    chatgpt: Math.max(tail.lastIndexOf('@chatgpt'), tail.lastIndexOf('@gpt')),
+    human: Math.max(tail.lastIndexOf('@' + state.cfg.name.toLowerCase()), tail.lastIndexOf('@yo'))
+  };
+  let best = null, bp = -1;
+  for (const k in pos) if (pos[k] > bp) { bp = pos[k]; best = k; }
+  if (bp < 0 || best === from) return null;
+  return best;
+}
+
+async function speak(who, extraInstruction, kind) {
+  setStatus(`${LABEL[who]} está trabajando…`);
+  try {
+    const prompt = promptFor(who, extraInstruction);
+    let reply = (who === 'claude' ? await askClaude(prompt) : await askChatGPT(prompt)).trim();
+    reply = reply.replace(new RegExp('^\\[?' + LABEL[who] + '\\]?\\s*:\\s*', 'i'), '');
+    let updated = false;
+    const dm = reply.match(/<documento>([\s\S]*?)(<\/documento>|$)/i);
+    if (dm) {
+      state.doc = { text: dm[1].trim(), by: LABEL[who], t: Date.now() }; updated = true;
+      reply = reply.replace(dm[0], '').trim();
+    }
+    const done = /\[listo\]/i.test(reply);
+    const approved = /\[aprobado\]/i.test(reply);
+    reply = reply.replace(/\[(listo|aprobado)\]/ig, '').trim();
+    const silent = !reply || /^\[?silencio\]?\.?$/i.test(reply);
+    if (silent && !updated) return { silent: true };
+    const extra = {};
+    if (updated) extra.doc = true;
+    if (kind) extra.kind = kind;
+    if (done) extra.done = true;
+    if (approved) extra.approved = true;
+    push(who, silent ? '(actualicé el documento)' : reply, extra);
+    return { next: handoff(reply, who), done, approved };
+  } catch (e) {
+    if (stopRequested) return { error: true };
+    push('system', `${LABEL[who]}: ${e.message}`, { error: true });
+    return { error: true };
+  } finally { setStatus(''); }
+}
+
+async function runLoop(trigger) {
+  if (state.running) { wakeAgain = true; return; }
+  state.running = true; stopRequested = false; save();
+  try {
+    do {
+      wakeAgain = false;
+      await oneRound(trigger);
+      trigger = '';
+    } while (wakeAgain && !stopRequested);
+  } catch (e) {
+    push('system', 'Error del equipo: ' + e.message, { error: true });
+  } finally {
+    if (stopRequested) push('system', 'Detenido.');
+    state.running = false; stopRequested = false; setStatus(''); save();
+  }
+}
+
+async function oneRound(text) {
+  const c = state.cfg, active = c.active;
+  const lastHuman = [...state.messages].reverse().find(m => m.from === 'me');
+  const m = mentions(text || (lastHuman ? lastHuman.text : ''));
+  let first;
+  if (m.claude && !m.chatgpt) first = 'claude';
+  else if (m.chatgpt && !m.claude) first = 'chatgpt';
+  else first = active.claude ? 'claude' : 'chatgpt';
+  if (!active[first]) first = other(first);
+  const both = active.claude && active.chatgpt;
+  const onlyOne = (m.claude !== m.chatgpt) || !both;
+
+  if (c.mode === 'simple') {
+    const order = onlyOne ? [first] : [first, other(first)];
+    for (const w of order) { if (stopRequested) break; await speak(w); }
+    return;
+  }
+
+  const auto = c.mode === 'auto';
+  const max = auto ? Math.max(4, +c.maxTurnsAuto || 24) : Math.max(2, +c.maxTurnsTeam || 8);
+  let who = first, turns = 0, silentInARow = 0, finished = false, pendingReview = false;
+  if (auto) push('system', `Modo autónomo: el equipo trabaja hasta terminar (máximo ${max} turnos). Puedes cerrar el teléfono.`);
+
+  while (!stopRequested && turns < max && !wakeAgain) {
+    const r = await speak(who);
+    turns++;
+    if (r.error) break;
+    if (r.silent) { silentInARow++; if (silentInARow >= 2) break; who = both ? other(who) : who; continue; }
+    silentInARow = 0;
+
+    if (auto) {
+      if (pendingReview && r.approved) { finished = true; break; }
+      if (r.done) {
+        if (!both) { finished = true; break; }
+        pendingReview = true; who = other(who); continue;       // el otro revisa
+      }
+      pendingReview = false;
+      who = both ? other(who) : who;                             // en autónomo se alternan siempre
+      continue;
+    }
+
+    // Modo equipo: se detienen cuando te necesitan o terminan
+    if (r.done) { push('system', 'El equipo considera esta parte terminada. Te toca.'); finished = true; break; }
+    if (r.next === 'human') break;
+    let next = r.next;
+    if (!next) { if (onlyOne) break; next = other(who); }
+    if (!active[next]) break;
+    who = next;
+  }
+
+  if (auto && !stopRequested && !wakeAgain) {
+    if (!finished) push('system', `Se alcanzó el máximo de ${max} turnos. Preparan el informe con lo que hay.`);
+    const reporter = active.claude ? 'claude' : 'chatgpt';
+    await speak(reporter,
+      `El trabajo autónomo terminó${finished ? ' (aprobado por ambos)' : ' (límite de turnos)'}. Escribe ahora el INFORME FINAL para ${c.name}, que solo evalúa resultados. Formato:
+📋 INFORME
+• Resultado: qué se entregó y dónde (el documento del equipo).
+• Decisiones y supuestos importantes que tomaron.
+• Cómo evaluarlo: 2–4 criterios concretos para que ${c.name} juzgue si quedó bien.
+• Pendiente o riesgos (si hay).
+No uses <documento> ni menciones (@). Sé conciso.`, 'report');
+  } else if (!auto && turns >= max && !stopRequested && !wakeAgain && !finished) {
+    push('system', `Pausa tras ${max} turnos. Escribe algo para que sigan.`);
+  }
+}
+
+// ---------- HTTP ----------
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', d => { body += d; if (body.length > 4e6) req.destroy(); });
+    req.on('end', () => { try { resolve(body ? JSON.parse(body) : {}); } catch (e) { reject(e); } });
+  });
+}
+function publicState() {
+  return { version: state.version, messages: state.messages, doc: state.doc, cfg: state.cfg,
+           running: state.running, status: state.status, tradingview: tvOn(), pin: !!PIN };
+}
 
 const server = http.createServer(async (req, res) => {
   const send = (status, body, type = 'application/json') => {
     res.writeHead(status, { 'content-type': type + '; charset=utf-8', 'cache-control': 'no-store' });
     res.end(type === 'application/json' ? JSON.stringify(body) : body);
   };
+  const url = new URL(req.url, 'http://x');
 
-  if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?') || req.url === '/index.html')) {
+  if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     return send(200, fs.readFileSync(path.join(__dirname, 'public', 'index.html')), 'text/html');
   }
-  if (req.method === 'GET' && req.url === '/api/status') {
+  if (req.method === 'GET' && url.pathname === '/api/status') {
     return send(200, { ok: true, pin: !!PIN, tradingview: tvOn() });
   }
-  if (req.method === 'POST' && req.url === '/api/agent') {
-    let body = '';
-    req.on('data', d => { body += d; if (body.length > 2e6) req.destroy(); });
-    req.on('end', async () => {
-      let data;
-      try { data = JSON.parse(body); } catch (e) { return send(400, { error: 'petición inválida' }); }
-      if (PIN && data.pin !== PIN) return send(401, { error: 'PIN incorrecto (⚙️ Ajustes)' });
-      const who = data.who;
-      if (who !== 'claude' && who !== 'chatgpt') return send(400, { error: 'agente desconocido' });
-      if (busy[who]) return send(429, { error: 'todavía está respondiendo el mensaje anterior' });
-      busy[who] = true;
-      const t0 = Date.now();
-      try {
-        const text = who === 'claude' ? await askClaude(data.prompt) : await askChatGPT(data.prompt);
-        console.log(`[${new Date().toLocaleTimeString()}] ${who} respondió en ${((Date.now() - t0) / 1000).toFixed(1)} s`);
-        send(200, { text });
-      } catch (e) {
-        console.error(`[${who}]`, e.message);
-        send(500, { error: e.message });
-      } finally { busy[who] = false; }
-    });
-    return;
+  if (PIN && req.headers['x-pin'] !== PIN) return send(401, { error: 'PIN incorrecto (⚙️ Ajustes)' });
+
+  try {
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      const v = parseInt(url.searchParams.get('v') || '0', 10);
+      if (v === state.version) return send(200, { same: true, version: state.version });
+      return send(200, publicState());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/send') {
+      const { text } = await readBody(req);
+      if (!text || !String(text).trim()) return send(400, { error: 'mensaje vacío' });
+      push('me', String(text).trim());
+      runLoop(String(text));
+      return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/stop') {
+      if (state.running) { stopRequested = true; if (currentAbort) currentAbort(); }
+      return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/config') {
+      const b = await readBody(req);
+      const c = state.cfg;
+      if (typeof b.name === 'string') c.name = b.name.trim() || 'Yo';
+      if (['auto', 'team', 'simple'].includes(b.mode)) c.mode = b.mode;
+      if (typeof b.roleClaude === 'string') c.roleClaude = b.roleClaude.trim() || DEFAULT_ROLES.claude;
+      if (typeof b.roleGpt === 'string') c.roleGpt = b.roleGpt.trim() || DEFAULT_ROLES.chatgpt;
+      if (b.maxTurnsTeam) c.maxTurnsTeam = Math.min(30, Math.max(2, parseInt(b.maxTurnsTeam) || 8));
+      if (b.maxTurnsAuto) c.maxTurnsAuto = Math.min(60, Math.max(4, parseInt(b.maxTurnsAuto) || 24));
+      if (typeof b.extra === 'string') c.extra = b.extra.trim();
+      if (b.active && typeof b.active === 'object') {
+        c.active = { claude: !!b.active.claude, chatgpt: !!b.active.chatgpt };
+        if (!c.active.claude && !c.active.chatgpt) c.active.claude = true;
+      }
+      save(); return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/doc') {
+      const { text } = await readBody(req);
+      if (typeof text === 'string' && text !== state.doc.text) {
+        state.doc = { text, by: state.cfg.name, t: Date.now() };
+        push('system', `${state.cfg.name} editó el documento del equipo.`);
+      }
+      return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/clear') {
+      if (state.running) return send(409, { error: 'El equipo está trabajando. Detenlo primero.' });
+      state.messages = []; state.doc = { text: '', by: '', t: 0 }; save();
+      return send(200, { ok: true });
+    }
+    // Llamada directa a un agente (la usa la prueba del instalador)
+    if (req.method === 'POST' && url.pathname === '/api/agent') {
+      const data = await readBody(req);
+      if (data.who !== 'claude' && data.who !== 'chatgpt') return send(400, { error: 'agente desconocido' });
+      const text = data.who === 'claude' ? await askClaude(data.prompt) : await askChatGPT(data.prompt);
+      return send(200, { text });
+    }
+  } catch (e) {
+    return send(500, { error: e.message });
   }
   send(404, { error: 'no encontrado' });
 });
@@ -116,5 +382,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('\n  Equipo IA funcionando.\n');
   console.log(`  En esta PC:      http://localhost:${PORT}`);
   ips.forEach(ip => console.log(`  En tu teléfono:  http://${ip}:${PORT}   (misma WiFi o Tailscale)`));
-  console.log('\n  Deja esta ventana abierta mientras uses el chat.\n');
+  console.log('\n  Deja esta ventana abierta: el equipo trabaja aquí aunque cierres el teléfono.\n');
 });
