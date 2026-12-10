@@ -150,6 +150,7 @@
     <input id="sPin" type="password" autocomplete="off">
     <div class="hint">Todo se guarda en el server. Claude usa tu suscripción de Claude y ChatGPT tu suscripción de ChatGPT.</div>
     <div class="btns">
+      <button class="btn ghost" id="updBtn">⬇️ Actualizar el servidor</button>
       <button class="btn danger" id="clearBtn">Borrar chat y documento</button>
       <button class="btn ghost" id="setClose">Cancelar</button>
       <button class="btn primary" id="setSave">Guardar</button>
@@ -322,6 +323,14 @@ $('setSave').onclick = async () => {
                  quality: $('sQuality').value, maxTurnsAuto: $('sMaxAuto').value, maxTurnsTeam: $('sMaxTeam').value, extra: $('sExtra').value,
                  schedule: S ? readSched() : undefined, skipDates: S ? $('sSkip').value : undefined });
   $('settings').classList.remove('open'); version = 0; poll();
+};
+let updArmed = false;
+$('updBtn').onclick = async () => {
+  const b = $('updBtn');
+  if (!updArmed) { updArmed = true; b.textContent = 'Toca otra vez para actualizar'; setTimeout(() => { updArmed = false; b.textContent = '⬇️ Actualizar el servidor'; }, 3000); return; }
+  updArmed = false; b.textContent = '⬇️ Actualizar el servidor';
+  try { await api('/api/update', {}); } catch(e){ alertMsg(e.message); }
+  $('settings').classList.remove('open'); poll();
 };
 let clearArmed = false;
 $('clearBtn').onclick = async () => {
