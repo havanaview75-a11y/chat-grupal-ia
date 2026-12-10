@@ -42,9 +42,11 @@ $toml = Join-Path $codexDir 'config.toml'
 $existing = if (Test-Path $toml) { [IO.File]::ReadAllText($toml) } else { '' }
 if ($existing -notmatch '\[mcp_servers\.tradingview\]') {
   $tools = ($readTools | ForEach-Object { '"' + $_ + '"' }) -join ', '
-  $block = "`r`n[mcp_servers.tradingview]`r`ncommand = `"node`"`r`nargs = ['$mcp']`r`nenabled_tools = [$tools]`r`n"
+  $block = "`r`n[mcp_servers.tradingview]`r`ncommand = `"node`"`r`nargs = ['$mcp']`r`nenabled_tools = [$tools]`r`ndefault_tools_approval_mode = `"approve`"`r`n"
   [IO.File]::AppendAllText($toml, $block, $utf8)
   Write-Host 'Agregado a config.toml.'
+} elseif ($existing -notmatch 'default_tools_approval_mode') {
+  Warn 'TradingView ya estaba en config.toml sin aprobacion automatica: agrega la linea default_tools_approval_mode = "approve" bajo [mcp_servers.tradingview].'
 } else { Write-Host 'Ya estaba en config.toml.' }
 
 Step 'Buscando TradingView Desktop'
