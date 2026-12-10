@@ -498,6 +498,17 @@ const server = http.createServer(async (req, res) => {
       state.messages = []; state.doc = { text: '', by: '', t: 0 }; save();
       return send(200, { ok: true });
     }
+    // Botón "Actualizar el servidor": baja la última versión de GitHub y reinicia (solo Windows)
+    if (req.method === 'POST' && url.pathname === '/api/update') {
+      if (process.platform !== 'win32') return send(400, { error: 'La actualización automática solo funciona en Windows.' });
+      if (state.running) return send(409, { error: 'El equipo está trabajando. Espera a que termine o detenlo.' });
+      const ps = "irm https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/actualizar.ps1 | iex";
+      const enc = Buffer.from(ps, 'utf16le').toString('base64');
+      push('system', 'Actualizando el servidor… vuelve en 1 minuto.');
+      spawn('cmd.exe', ['/c', `start "EquipoIA-actualizar" /min powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${enc}`],
+            { windowsVerbatimArguments: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      return send(200, { ok: true });
+    }
     // Llamada directa a un agente (la usa la prueba del instalador)
     if (req.method === 'POST' && url.pathname === '/api/agent') {
       const data = await readBody(req);
