@@ -120,6 +120,13 @@
     <textarea id="sRoleClaude"></textarea>
     <label>Rol de ChatGPT en el equipo</label>
     <textarea id="sRoleGpt"></textarea>
+    <label>Calidad y consumo de tu plan de Claude</label>
+    <select id="sQuality" style="width:100%;background:#2a3942;border:none;border-radius:6px;padding:9px;color:var(--text);font:inherit;font-size:16px">
+      <option value="max">Máxima calidad: modelo más potente, todo el historial (gasta más)</option>
+      <option value="balanced">Equilibrado (recomendado): modelo de tu plan, historial reciente</option>
+      <option value="save">Ahorro: modelo ligero, historial corto (rinde más la semana)</option>
+    </select>
+    <div class="hint">El documento del equipo siempre se envía completo, así que el trabajo no se pierde en ningún modo.</div>
     <label>Máximo de turnos en modo autónomo</label>
     <input id="sMaxAuto" type="number" min="4" max="60" placeholder="24">
     <label>Máximo de turnos en modo equipo</label>
@@ -272,7 +279,7 @@ $('copyBtn').onclick = async () => {
 function openSettings(){
   if (S) {
     $('sName').value = S.cfg.name; $('sRoleClaude').value = S.cfg.roleClaude; $('sRoleGpt').value = S.cfg.roleGpt;
-    $('sMaxAuto').value = S.cfg.maxTurnsAuto; $('sMaxTeam').value = S.cfg.maxTurnsTeam; $('sExtra').value = S.cfg.extra;
+    $('sQuality').value = S.cfg.quality || 'balanced'; $('sMaxAuto').value = S.cfg.maxTurnsAuto; $('sMaxTeam').value = S.cfg.maxTurnsTeam; $('sExtra').value = S.cfg.extra;
   }
   $('sPin').value = pin;
   $('settings').classList.add('open');
@@ -282,7 +289,7 @@ $('setClose').onclick = () => $('settings').classList.remove('open');
 $('setSave').onclick = async () => {
   pin = $('sPin').value.trim(); try { localStorage.setItem('eq_pin', pin); } catch(e){}
   await setCfg({ name: $('sName').value, roleClaude: $('sRoleClaude').value, roleGpt: $('sRoleGpt').value,
-                 maxTurnsAuto: $('sMaxAuto').value, maxTurnsTeam: $('sMaxTeam').value, extra: $('sExtra').value });
+                 quality: $('sQuality').value, maxTurnsAuto: $('sMaxAuto').value, maxTurnsTeam: $('sMaxTeam').value, extra: $('sExtra').value });
   $('settings').classList.remove('open'); version = 0; poll();
 };
 let clearArmed = false;
