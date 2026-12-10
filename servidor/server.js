@@ -24,11 +24,12 @@ const DEFAULT_ROLES = {
   claude: 'Arquitecto y redactor: organiza el plan, reparte el trabajo, redacta y mantiene el documento del equipo claro y bien estructurado.',
   chatgpt: 'Generador de ideas y revisor crítico: propone alternativas y ejemplos, detecta errores o huecos y exige mejoras concretas antes de aprobar.'
 };
-// Mensajes programados (hora de Nueva York, lunes a viernes). Solo "cierre" viene encendido.
+// Mensajes programados (hora de Nueva York, lunes a viernes). Los envía el server solo: Joany no tiene que escribir nada.
+const REVIEWS_ON = ['09:30', '10:15', '11:00'];
 const DEFAULT_SCHEDULE = [
   { on: false, time: '09:15', text: 'preparación', mode: 'team' },
   ...['09:30','09:45','10:00','10:15','10:30','10:45','11:00','11:15','11:30']
-     .map(t => ({ on: false, time: t, text: 'revisión', mode: 'simple' })),
+     .map(t => ({ on: REVIEWS_ON.includes(t), time: t, text: 'revisión', mode: 'simple' })),
   { on: true, time: '16:05', text: 'cierre', mode: 'auto' }
 ];
 let state = {
@@ -37,13 +38,15 @@ let state = {
   doc: { text: '', by: '', t: 0 },
   cfg: { name: 'Joany', mode: 'auto', roleClaude: DEFAULT_ROLES.claude, roleGpt: DEFAULT_ROLES.chatgpt,
          maxTurnsTeam: 8, maxTurnsAuto: 24, extra: '', active: { claude: true, chatgpt: true }, quality: 'balanced',
-         schedule: DEFAULT_SCHEDULE, skipDates: '2026-12-25, 2027-01-01' },
+         schedule: DEFAULT_SCHEDULE, schedVersion: 2, skipDates: '2026-12-25, 2027-01-01' },
   running: false,
   status: ''
 };
 try {
   const saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-  state = Object.assign(state, saved, { cfg: Object.assign(state.cfg, saved.cfg || {}), running: false, status: '' });
+  const savedCfg = saved.cfg || {};
+  if ((savedCfg.schedVersion || 0) < 2) { delete savedCfg.schedule; delete savedCfg.schedVersion; }  // horario nuevo con revisiones activas
+  state = Object.assign(state, saved, { cfg: Object.assign(state.cfg, savedCfg), running: false, status: '' });
 } catch (e) {}
 function save() {
   state.version++;
@@ -116,6 +119,8 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 - Cuando el trabajo trate del gráfico, del mercado o de una operación, LÉELO con las herramientas antes de opinar: empieza con chart_get_state, luego quote_get, data_get_ohlcv (pocas velas, p. ej. 50) y data_get_study_values para los indicadores.
 - Cita datos concretos (símbolo, temporalidad, precio, valores de indicadores). Nunca inventes números: si una herramienta falla, dilo.
 - No puedes cambiar el gráfico ni operar: solo leer.
+- Calcula tú mismo los niveles (PDH, PDL, ONH, ONL, rangos) a partir de data_get_ohlcv; no le pidas a Joany que agregue indicadores.
+- El chat no recibe imágenes: nunca pidas capturas. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
 
 `;
 
@@ -136,6 +141,16 @@ async function askChatGPT(prompt) {
 const LABEL = { claude: 'Claude', chatgpt: 'ChatGPT' };
 const other = w => w === 'claude' ? 'chatgpt' : 'claude';
 
+function scheduleNote() {
+  const on = (state.cfg.schedule || []).filter(s => s.on);
+  if (!on.length) return '';
+  return `MENSAJES AUTOMÁTICOS
+- El servidor publica SOLO estos mensajes, de lunes a viernes (hora de Nueva York): ${on.map(s => s.time + ' «' + s.text + '»').join(', ')}.
+- ${state.cfg.name} NO los escribe y no está pendiente de horarios. Nunca le pidas que escriba algo a una hora, que esté atento o que apruebe tareas de Windows: él solo lee los resultados.
+- Si quieren cambiar el horario, propónganlo en el chat y ${state.cfg.name} lo ajusta en ⚙️ Ajustes cuando pueda.
+
+`;
+}
 function systemPrompt(who) {
   const c = state.cfg, me = LABEL[who], oth = LABEL[other(who)];
   const base = `Eres ${me}, miembro de un EQUIPO de trabajo en un chat grupal estilo WhatsApp.
@@ -144,7 +159,7 @@ Integrantes:
 - Claude (IA de Anthropic). Rol: ${c.roleClaude}
 - ChatGPT (IA de OpenAI). Rol: ${c.roleGpt}
 ${c.extra ? 'Contexto del equipo: ' + c.extra + '\n' : ''}
-CÓMO TRABAJA EL EQUIPO
+${scheduleNote()}CÓMO TRABAJA EL EQUIPO
 - Lees TODO el chat. Cada mensaje aparece como "[Nombre]: texto"; los tuyos están marcados con (tú).
 - Aporta desde TU rol. No repitas lo que ya dijo ${oth}: construye encima, corrige, complementa o reparte el trabajo.
 - Mensajes de chat: naturales y cortos (normalmente 1–5 frases). Lo largo va al documento, no al chat.
