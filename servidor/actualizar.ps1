@@ -12,13 +12,14 @@ if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
 Expand-Archive $zip $tmp -Force
 Copy-Item (Join-Path $tmp 'chat-grupal-ia-main\servidor\*') $dest -Recurse -Force
 
+Write-Host "`nArchivos copiados a $dest" -ForegroundColor Cyan
 Write-Host "`n==> Reiniciando el servidor del chat" -ForegroundColor Cyan
 $ErrorActionPreference = 'Continue'
 $pids = @(Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess)
 $pids += Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
   Where-Object { $_.CommandLine -like '*server.js*' -and $_.CommandLine -notlike '*tradingview*' } |
   Select-Object -ExpandProperty ProcessId
-$pids | Sort-Object -Unique | ForEach-Object { & taskkill /PID $_ /T /F 2>$null | Out-Null }
+$pids | Sort-Object -Unique | Where-Object { $_ -ne $PID } | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue; & taskkill /PID $_ /F 2>$null | Out-Null }
 Start-Sleep 2
 if (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue) {
   Write-Host "`nNo pude cerrar el servidor viejo: abre PowerShell COMO ADMINISTRADOR y vuelve a pegar el comando." -ForegroundColor Yellow
