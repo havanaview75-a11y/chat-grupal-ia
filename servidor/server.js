@@ -570,16 +570,26 @@ const server = http.createServer(async (req, res) => {
       try { push('system', '📷 Gráfico de TradingView ahora', { image: await captureChart() }); return send(200, { ok: true }); }
       catch (e) { return send(500, { error: 'No pude tomar la foto: ' + e.message }); }
     }
-    // Botón "Actualizar el servidor": baja la última versión de GitHub y reinicia (solo Windows)
+    // Botón "Actualizar el servidor": baja la última versión de GitHub y reinicia (solo Windows).
+    // PowerShell se lanza aparte (no queda colgado de este proceso) y deja su salida en data/update.log.
     if (req.method === 'POST' && url.pathname === '/api/update') {
       if (process.platform !== 'win32') return send(400, { error: 'La actualización automática solo funciona en Windows.' });
       if (state.running) return send(409, { error: 'El equipo está trabajando. Espera a que termine o detenlo.' });
-      const ps = "irm https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/actualizar.ps1 | iex";
+      const log = path.join(DATA_DIR, 'update.log');
+      const ps = `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ` +
+        `& { irm 'https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/actualizar.ps1' | iex } *>&1 | Out-File -Encoding utf8 '${log}'`;
       const enc = Buffer.from(ps, 'utf16le').toString('base64');
+      try { fs.writeFileSync(log, 'Iniciando actualización ' + new Date().toISOString() + '\n'); } catch (e) {}
       push('system', 'Actualizando el servidor… vuelve en 1 minuto.');
-      spawn('cmd.exe', ['/c', `start "EquipoIA-actualizar" /min powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${enc}`],
-            { windowsVerbatimArguments: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      try {
+        spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', enc],
+              { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } catch (e) { push('system', 'No pude lanzar la actualización: ' + e.message, { error: true }); }
       return send(200, { ok: true });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/update-log') {
+      try { return send(200, fs.readFileSync(path.join(DATA_DIR, 'update.log'), 'utf8'), 'text/plain'); }
+      catch (e) { return send(200, '(sin registro todavía)', 'text/plain'); }
     }
     // Llamada directa a un agente (la usa la prueba del instalador)
     if (req.method === 'POST' && url.pathname === '/api/agent') {
