@@ -303,7 +303,10 @@ function liveUrl(){ return '/api/chart.jpg?t=' + Date.now() + (pin ? '&pin=' + e
 function refreshPanel(){
   if (panelLoading) return; panelLoading = true;
   const im = new Image();
-  im.onload = () => { $('panelImg').src = im.src; $('panelFull').href = im.src; $('panelMsg').style.display = 'none'; panelLoading = false; };
+  im.onload = () => {
+    const p = $('panel'), h = Math.round(p.clientWidth * im.naturalHeight / im.naturalWidth);
+    p.style.height = Math.min(Math.round(window.innerHeight * 0.55), Math.max(160, h)) + 'px';
+    $('panelImg').src = im.src; $('panelFull').href = im.src; $('panelMsg').style.display = 'none'; panelLoading = false; };
   im.onerror = () => { $('panelMsg').textContent = 'No puedo ver TradingView ahora (¿está abierto en el server?). Reintentando…'; $('panelMsg').style.display = 'grid'; panelLoading = false; };
   im.src = liveUrl();
 }
