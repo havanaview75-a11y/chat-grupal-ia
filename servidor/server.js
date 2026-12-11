@@ -120,7 +120,8 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 - Cita datos concretos (símbolo, temporalidad, precio, valores de indicadores). Nunca inventes números: si una herramienta falla, dilo.
 - No puedes cambiar el gráfico ni operar: solo leer.
 - Calcula tú mismo los niveles (PDH, PDL, ONH, ONL, rangos) a partir de data_get_ohlcv; no le pidas a Joany que agregue indicadores.
-- El chat no recibe imágenes: nunca pidas capturas. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
+- Si Joany pide VER el gráfico, escribe [captura] en tu mensaje: el servidor adjunta una foto y abre en su pantalla el gráfico en vivo, arriba del chat. Hazlo solo cuando lo pida.
+- No le pidas capturas a Joany. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
 
 `;
 
@@ -228,17 +229,23 @@ async function speak(who, extraInstruction, kind) {
       state.doc = { text: dm[1].trim(), by: LABEL[who], t: Date.now() }; updated = true;
       reply = reply.replace(dm[0], '').trim();
     }
+    const wantsShot = /\[captura\]/i.test(reply);
+    reply = reply.replace(/\[captura\]/ig, '').trim();
     const done = /\[listo\]/i.test(reply);
     const approved = /\[aprobado\]/i.test(reply);
     reply = reply.replace(/\[(listo|aprobado)\]/ig, '').trim();
     const silent = !reply || /^\[?silencio\]?\.?$/i.test(reply);
-    if (silent && !updated) return { silent: true };
+    if (silent && !updated && !wantsShot) return { silent: true };
     const extra = {};
+    if (wantsShot) {
+      try { extra.image = await captureChart(); }
+      catch (e) { push('system', 'No pude tomar la foto del gráfico: ' + e.message, { error: true }); }
+    }
     if (updated) extra.doc = true;
     if (kind) extra.kind = kind;
     if (done) extra.done = true;
     if (approved) extra.approved = true;
-    push(who, silent ? '(actualicé el documento)' : reply, extra);
+    push(who, silent ? (extra.image ? '📷 Así está el gráfico ahora:' : '(actualicé el documento)') : reply, extra);
     return { next: handoff(reply, who), done, approved };
   } catch (e) {
     if (stopRequested) return { error: true };
@@ -417,6 +424,51 @@ async function tvWatchdog() {
 setInterval(tvWatchdog, 60 * 1000);
 setTimeout(tvWatchdog, 5000);
 
+// ---------- Foto del gráfico ----------
+// Toma una captura de la página del gráfico de TradingView y la guarda en data/shots. Solo lee la pantalla.
+const SHOTS = path.join(DATA_DIR, 'shots');
+fs.mkdirSync(SHOTS, { recursive: true });
+function cdpCall(wsUrl, method, params) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const t = setTimeout(() => { try { ws.close(); } catch (e) {} reject(new Error('TradingView no respondió')); }, 15000);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method, params: params || {} }));
+    ws.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id !== 1) return;
+      clearTimeout(t); ws.close();
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    };
+    ws.onerror = () => { clearTimeout(t); reject(new Error('no pude conectar con TradingView')); };
+  });
+}
+async function captureBuffer(quality) {
+  if (typeof WebSocket === 'undefined') throw new Error('Node es muy viejo para capturas');
+  let targets;
+  try { targets = await (await fetch(CDP + '/json', { signal: AbortSignal.timeout(4000) })).json(); }
+  catch (e) { throw new Error('TradingView no está abierto con el puerto de los agentes'); }
+  const tg = targets.find(x => x.type === 'page' && /\/chart/.test(x.url || '') && x.webSocketDebuggerUrl);
+  if (!tg) throw new Error('no encontré un gráfico abierto en TradingView');
+  const r = await cdpCall(tg.webSocketDebuggerUrl, 'Page.captureScreenshot', { format: 'jpeg', quality: quality || 75 });
+  return Buffer.from(r.data, 'base64');
+}
+let liveCache = { t: 0, buf: null, p: null };
+async function liveFrame() {                       // para el panel en vivo: como mucho una foto cada 2 s
+  if (liveCache.buf && Date.now() - liveCache.t < 2000) return liveCache.buf;
+  if (!liveCache.p) liveCache.p = captureBuffer(60).then(b => { liveCache = { t: Date.now(), buf: b, p: null }; return b; })
+    .catch(e => { liveCache.p = null; throw e; });
+  return liveCache.p;
+}
+async function captureChart() {
+  const buf = await captureBuffer(75);
+  state.panel = true; state.version++;             // abre el panel del gráfico en la pantalla de Joany
+  const name = Date.now().toString(36) + Math.random().toString(36).slice(2, 8) + '.jpg';
+  fs.writeFileSync(path.join(SHOTS, name), buf);
+  const files = fs.readdirSync(SHOTS).sort();
+  files.slice(0, Math.max(0, files.length - 200)).forEach(f => { try { fs.unlinkSync(path.join(SHOTS, f)); } catch (e) {} });
+  return '/shots/' + name;
+}
+
 // ---------- HTTP ----------
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -427,7 +479,7 @@ function readBody(req) {
 }
 function publicState() {
   return { version: state.version, messages: state.messages, doc: state.doc, cfg: state.cfg,
-           running: state.running, status: state.status, tradingview: tvOn(), pin: !!PIN };
+           running: state.running, status: state.status, tradingview: tvOn(), pin: !!PIN, panel: !!state.panel };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -439,6 +491,17 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     return send(200, fs.readFileSync(path.join(__dirname, 'public', 'index.html')), 'text/html');
+  }
+  if (req.method === 'GET' && /^\/shots\/[a-z0-9]+\.jpg$/.test(url.pathname)) {
+    const f = path.join(SHOTS, path.basename(url.pathname));
+    if (!fs.existsSync(f)) return send(404, { error: 'no encontrada' });
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'max-age=86400' });
+    return res.end(fs.readFileSync(f));
+  }
+  if (req.method === 'GET' && url.pathname === '/api/chart.jpg') {
+    if (PIN && url.searchParams.get('pin') !== PIN) return send(401, { error: 'PIN' });
+    try { const b = await liveFrame(); res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' }); return res.end(b); }
+    catch (e) { return send(503, { error: e.message }); }
   }
   if (req.method === 'GET' && url.pathname === '/api/status') {
     return send(200, { ok: true, pin: !!PIN, tradingview: tvOn() });
@@ -497,6 +560,15 @@ const server = http.createServer(async (req, res) => {
       if (state.running) return send(409, { error: 'El equipo está trabajando. Detenlo primero.' });
       state.messages = []; state.doc = { text: '', by: '', t: 0 }; save();
       return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/panel') {
+      const { open } = await readBody(req);
+      state.panel = !!open; state.version++;
+      return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/capture') {
+      try { push('system', '📷 Gráfico de TradingView ahora', { image: await captureChart() }); return send(200, { ok: true }); }
+      catch (e) { return send(500, { error: 'No pude tomar la foto: ' + e.message }); }
     }
     // Botón "Actualizar el servidor": baja la última versión de GitHub y reinicia (solo Windows)
     if (req.method === 'POST' && url.pathname === '/api/update') {
