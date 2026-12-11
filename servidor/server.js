@@ -469,6 +469,64 @@ async function captureChart() {
   return '/shots/' + name;
 }
 
+// ---------- Actualización desde el teléfono ----------
+const RAW = process.env.UPDATE_RAW || 'https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/';
+const UPDATE_FILES = ['server.js', 'public/index.html', 'actualizar.ps1', 'instalar.ps1', 'instalar-tradingview.ps1'];
+const UPDATE_LOG = path.join(DATA_DIR, 'update.log');
+let updating = false;
+function ulog(line) { try { fs.appendFileSync(UPDATE_LOG, new Date().toISOString() + '  ' + line + '\n'); } catch (e) {} }
+async function selfUpdate() {
+  fs.writeFileSync(UPDATE_LOG, '');
+  ulog('Descargando la última versión de GitHub');
+  const got = {};
+  for (const f of UPDATE_FILES) {             // primero se descarga todo; si algo falla no se toca nada
+    const r = await fetch(RAW + f + '?t=' + Date.now(), { signal: AbortSignal.timeout(30000), headers: { 'cache-control': 'no-cache' } });
+    if (!r.ok) throw new Error(f + ': GitHub respondió ' + r.status);
+    got[f] = Buffer.from(await r.arrayBuffer());
+    ulog('  ' + f + ' (' + got[f].length + ' bytes)');
+  }
+  const code = got['server.js'].toString('utf8');
+  if (!code.includes('server.listen') || !got['public/index.html'].toString('utf8').includes('</html>'))
+    throw new Error('los archivos descargados están incompletos');
+  try { new Function(code.replace(/^#!.*/, '')); } catch (e) { throw new Error('server.js nuevo tiene un error: ' + e.message); }
+  for (const f of UPDATE_FILES) {
+    const dest = path.join(__dirname, f);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest + '.new', got[f]);
+    fs.renameSync(dest + '.new', dest);
+  }
+  ulog('Archivos guardados. Reiniciando el servidor');
+  restartSelf();
+}
+function restartSelf() {
+  // Cierra el puerto, arranca la versión nueva y solo se apaga cuando la nueva ya responde.
+  // Si la nueva no arranca en 25 s, este proceso vuelve a abrir el puerto y el chat sigue funcionando.
+  const out = fs.openSync(path.join(DATA_DIR, 'server.log'), 'a');
+  server.close();
+  setTimeout(async () => {
+    let child;
+    try {
+      child = spawn(process.execPath, [__filename], { cwd: __dirname, env: process.env, detached: true,
+                                                     stdio: ['ignore', out, out], windowsHide: true });
+      child.on('error', e => ulog('No pude arrancar la versión nueva: ' + e.message));
+      child.unref();
+      ulog('Arrancando la versión nueva (proceso ' + child.pid + ')');
+    } catch (e) { ulog('No pude arrancar la versión nueva: ' + e.message); }
+    for (let i = 0; child && i < 25; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      try {
+        const r = await fetch(`http://127.0.0.1:${PORT}/api/status`, { signal: AbortSignal.timeout(1500) });
+        if (r.ok) { ulog('La versión nueva respondió. Cerrando la vieja'); return process.exit(0); }
+      } catch (e) {}
+    }
+    try { if (child) child.kill(); } catch (e) {}
+    ulog('ERROR: la versión nueva no arrancó; sigue la anterior (los archivos nuevos quedan guardados)');
+    updating = false;
+    server.listen(PORT, '0.0.0.0');
+    push('system', 'La actualización no pudo reiniciar el servidor. El chat sigue con la versión anterior.', { error: true });
+  }, 500);
+}
+
 // ---------- HTTP ----------
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -570,23 +628,20 @@ const server = http.createServer(async (req, res) => {
       try { push('system', '📷 Gráfico de TradingView ahora', { image: await captureChart() }); return send(200, { ok: true }); }
       catch (e) { return send(500, { error: 'No pude tomar la foto: ' + e.message }); }
     }
-    // Botón "Actualizar el servidor": baja la última versión de GitHub y reinicia (solo Windows).
-    // PowerShell se lanza con su propia consola oculta (sin "detached": PowerShell no arranca sin consola)
-    // y deja su salida en data/update.log. actualizar.ps1 cierra este proceso sin cerrar a sus hijos.
+    // Botón "Actualizar el servidor": el propio server baja los archivos nuevos de GitHub,
+    // los guarda y se reinicia solo. No usa PowerShell ni ventanas: funciona desde el teléfono.
     if (req.method === 'POST' && url.pathname === '/api/update') {
-      if (process.platform !== 'win32') return send(400, { error: 'La actualización automática solo funciona en Windows.' });
       if (state.running) return send(409, { error: 'El equipo está trabajando. Espera a que termine o detenlo.' });
-      const log = path.join(DATA_DIR, 'update.log');
-      const ps = `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ` +
-        `& { irm 'https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/actualizar.ps1' | iex } *>&1 | Out-File -Encoding utf8 '${log}'`;
-      const enc = Buffer.from(ps, 'utf16le').toString('base64');
-      try { fs.writeFileSync(log, 'Iniciando actualización ' + new Date().toISOString() + '\n'); } catch (e) {}
+      if (updating) return send(409, { error: 'Ya se está actualizando.' });
+      updating = true;
       push('system', 'Actualizando el servidor… vuelve en 1 minuto.');
-      try {
-        spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', enc],
-              { stdio: 'ignore', windowsHide: true }).unref();
-      } catch (e) { push('system', 'No pude lanzar la actualización: ' + e.message, { error: true }); }
-      return send(200, { ok: true });
+      send(200, { ok: true });
+      selfUpdate().catch(e => {
+        updating = false;
+        ulog('ERROR: ' + e.message);
+        push('system', 'No pude actualizar: ' + e.message + '. El chat sigue con la versión actual.', { error: true });
+      });
+      return;
     }
     if (req.method === 'GET' && url.pathname === '/api/update-log') {
       try { return send(200, fs.readFileSync(path.join(DATA_DIR, 'update.log'), 'utf8'), 'text/plain'); }
@@ -605,7 +660,18 @@ const server = http.createServer(async (req, res) => {
   send(404, { error: 'no encontrado' });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+let listenTries = 0;
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE' && ++listenTries < 40) { setTimeout(() => server.listen(PORT, '0.0.0.0'), 1000); return; }
+  console.error('No pude abrir el puerto ' + PORT + ': ' + e.message); process.exit(1);
+});
+server.listen(PORT, '0.0.0.0');
+server.once('listening', () => {
+  if (fs.existsSync(UPDATE_LOG) && fs.readFileSync(UPDATE_LOG, 'utf8').includes('Reiniciando')
+      && !/Listo|ERROR/.test(fs.readFileSync(UPDATE_LOG, 'utf8'))) {
+    ulog('Listo: versión nueva funcionando');
+    push('system', '✅ Servidor actualizado y funcionando.');
+  }
   const ips = Object.values(os.networkInterfaces()).flat()
     .filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address);
   console.log('\n  Equipo IA funcionando.\n');
