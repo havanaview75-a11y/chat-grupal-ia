@@ -69,6 +69,15 @@
   .srow .smode{flex:1}
   .srow .x{background:none;border:none;color:var(--muted);font-size:18px;cursor:pointer;padding:4px}
   .btn.small{padding:7px 10px;font-size:13px;margin-top:6px}
+  .shot{display:block;max-width:100%;border-radius:6px;margin-top:6px;border:1px solid #3b4a54}
+  .system .shotwrap{max-width:94%;margin:6px auto 0}
+  #panel{display:none;position:relative;height:46dvh;background:#131722;border-bottom:2px solid var(--accent);flex-shrink:0}
+  #panel.open{display:block}
+  #panel img{width:100%;height:100%;object-fit:contain;display:block}
+  #panel .pbar{position:absolute;top:6px;right:6px;display:flex;gap:6px}
+  #panel .pbar button{background:rgba(32,44,51,.85);color:var(--text);border:none;border-radius:16px;padding:6px 11px;font-size:13px;cursor:pointer}
+  #panel .pmsg{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:14px;text-align:center;padding:20px}
+  header button.on{color:var(--accent)}
 </style>
 </head>
 <body>
@@ -79,9 +88,16 @@
       <div class="title">Equipo: Claude, ChatGPT y yo</div>
       <div class="sub" id="status">Conectando…</div>
     </div>
+    <button title="Ver el gráfico en vivo arriba del chat" id="panelBtn">📈</button>
     <button title="Documento del equipo" id="docBtn">📄<span class="dot" id="docDot"></span></button>
     <button title="Ajustes" id="setBtn">⚙️</button>
   </header>
+
+  <div id="panel">
+    <img id="panelImg" alt="Gráfico de TradingView en vivo">
+    <div class="pmsg" id="panelMsg">Cargando el gráfico…</div>
+    <div class="pbar"><a id="panelFull" target="_blank"><button>Ampliar</button></a><button id="panelClose">✕ Cerrar</button></div>
+  </div>
 
   <div id="chat"></div>
 
@@ -193,7 +209,7 @@ const shortRole = w => ((w==='claude' ? S.cfg.roleClaude : S.cfg.roleGpt) || '')
 function bubble(m){
   if (m.from === 'system') {
     const d = document.createElement('div'); d.className = 'system' + (m.error ? ' error' : '');
-    d.innerHTML = '<span>' + esc(m.text) + '</span>'; return d;
+    d.innerHTML = '<span>' + esc(m.text) + '</span>' + (m.image ? `<div class="shotwrap"><a href="${esc(m.image)}" target="_blank"><img class="shot" src="${esc(m.image)}" alt="Gráfico"></a></div>` : ''); return d;
   }
   const row = document.createElement('div');
   row.className = 'row ' + (m.from === 'me' ? 'me' : 'them');
@@ -203,8 +219,9 @@ function bubble(m){
     name = `<div class="name ${m.from}">${LABEL[m.from]} <small>· ${m.kind==='report' ? 'Informe final' : esc(shortRole(m.from))}</small>${tags}</div>`;
   }
   if (m.from === 'me' && m.scheduled) name = '<div class="name" style="color:#7fd8b0">⏰ Programado</div>';
+  const shot = m.image ? `<a href="${esc(m.image)}" target="_blank"><img class="shot" src="${esc(m.image)}" alt="Gráfico"></a>` : '';
   const note = m.doc ? `<div><span class="docnote" data-doc="1">📄 Actualizó el documento del equipo</span></div>` : '';
-  row.innerHTML = `<div class="bubble${m.kind==='report' ? ' report' : ''}">${name}${fmt(m.text)}${note}<span class="time">${hhmm(m.t)}</span></div>`;
+  row.innerHTML = `<div class="bubble${m.kind==='report' ? ' report' : ''}">${name}${fmt(m.text)}${shot}${note}<span class="time">${hhmm(m.t)}</span></div>`;
   const n = row.querySelector('[data-doc]'); if (n) n.onclick = openDoc;
   return row;
 }
@@ -233,6 +250,7 @@ function render(){
   $('sendBtn').title = S.running ? 'Detener al equipo' : 'Enviar';
   $('input').placeholder = S.running ? 'Escribe para añadir algo mientras trabajan…' : 'Escribe una indicación';
   $('docDot').style.display = (S.doc.t && S.doc.t > seenDocT) ? 'block' : 'none';
+  if (!!S.panel !== $('panel').classList.contains('open')) showPanel(!!S.panel);
 }
 
 let polling = false;
@@ -279,6 +297,23 @@ function openDoc(){
   $('docDot').style.display = 'none';
 }
 $('docBtn').onclick = openDoc;
+// Panel del gráfico en vivo (arriba del chat)
+let panelTimer = null, panelLoading = false;
+function liveUrl(){ return '/api/chart.jpg?t=' + Date.now() + (pin ? '&pin=' + encodeURIComponent(pin) : ''); }
+function refreshPanel(){
+  if (panelLoading) return; panelLoading = true;
+  const im = new Image();
+  im.onload = () => { $('panelImg').src = im.src; $('panelFull').href = im.src; $('panelMsg').style.display = 'none'; panelLoading = false; };
+  im.onerror = () => { $('panelMsg').textContent = 'No puedo ver TradingView ahora (¿está abierto en el server?). Reintentando…'; $('panelMsg').style.display = 'grid'; panelLoading = false; };
+  im.src = liveUrl();
+}
+function showPanel(open){
+  $('panel').classList.toggle('open', open); $('panelBtn').classList.toggle('on', open);
+  if (open && !panelTimer) { refreshPanel(); panelTimer = setInterval(refreshPanel, 3000); }
+  if (!open && panelTimer) { clearInterval(panelTimer); panelTimer = null; }
+}
+$('panelBtn').onclick = async () => { const open = !$('panel').classList.contains('open'); showPanel(open); try { await api('/api/panel', { open }); } catch(e){} };
+$('panelClose').onclick = async () => { showPanel(false); try { await api('/api/panel', { open: false }); } catch(e){} };
 $('docClose').onclick = () => $('docModal').classList.remove('open');
 $('docSave').onclick = async () => {
   try { await api('/api/doc', { text: $('docText').value }); } catch(e){ alertMsg(e.message); }
