@@ -191,7 +191,7 @@ TURNOS
 - Responde en el idioma que use ${c.name}.`;
 }
 
-const seen = m => m.from !== 'system' || m.kind === 'datos';   // los agentes leen también los datos del servidor
+const seen = m => m.from !== 'system' || ['datos', 'backtest', 'plan'].includes(m.kind);   // los agentes leen también los datos del servidor
 function promptFor(who, extraInstruction) {
   const lastData = [...state.messages].reverse().find(m => m.kind === 'datos');
   const conv = state.messages.filter(seen).slice(-q().history).map(m => {
@@ -490,7 +490,7 @@ const MNQ_STATE = path.join(MNQ_DIR, 'estado.json');
 const BASE_REVIEWS = ['09:30', '10:15', '11:00', '16:05'];
 // El resumen del servidor llega a esas horas y a cualquier otra «revisión» activada en ⚙️ Ajustes.
 const reviewTimes = () => [...new Set(BASE_REVIEWS.concat((state.cfg.schedule || [])
-  .filter(s => s.on && /revisi/i.test(s.text)).map(s => s.time)))];
+  .filter(s => s.on && /revisi|prepar/i.test(s.text)).map(s => s.time)))];
 fs.mkdirSync(MNQ_DIR, { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
@@ -673,6 +673,7 @@ async function mnqSummary(label) {
   for (let i = 1; !last && i <= 4; i++) last = dayRows(addDays(n.date, -i)).pop();
   const lines = [`📊 Datos del servidor · ${label} ${n.time} ET (prueba: compárenlo con su propia lectura)`];
   if (err) lines.push(`⚠️ No pude leer el gráfico ahora: ${err}. Uso lo último guardado.`);
+  for (const h of summaryHooks) { try { lines.push(...(await h(n))); } catch (e) {} }   // p. ej. noticias del día (pro.js)
   if (!last) { lines.push('Todavía no hay velas guardadas.'); return lines.join('\n'); }
   const prev = readMnqState();
   const lastEt = etOf(last.ts);
@@ -791,7 +792,7 @@ setInterval(() => { collectorTick().catch(() => {}); }, 15 * 1000);
 
 // ---------- Actualización desde el teléfono ----------
 const RAW = process.env.UPDATE_RAW || 'https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/';
-const UPDATE_FILES = ['server.js', 'public/index.html', 'actualizar.ps1', 'instalar.ps1', 'instalar-tradingview.ps1'];
+const UPDATE_FILES = ['server.js', 'public/index.html', 'actualizar.ps1', 'instalar.ps1', 'instalar-tradingview.ps1', 'pro.js'];
 const UPDATE_LOG = path.join(DATA_DIR, 'update.log');
 let updating = false;
 function ulog(line) { try { fs.appendFileSync(UPDATE_LOG, new Date().toISOString() + '  ' + line + '\n'); } catch (e) {} }
@@ -801,7 +802,7 @@ async function selfUpdate() {
   const got = {};
   for (const f of UPDATE_FILES) {             // primero se descarga todo; si algo falla no se toca nada
     const r = await fetch(RAW + f + '?t=' + Date.now(), { signal: AbortSignal.timeout(30000), headers: { 'cache-control': 'no-cache' } });
-    if (!r.ok) throw new Error(f + ': GitHub respondió ' + r.status);
+    if (!r.ok) { if (f === 'pro.js' && r.status === 404) continue; throw new Error(f + ': GitHub respondió ' + r.status); }
     got[f] = Buffer.from(await r.arrayBuffer());
     ulog('  ' + f + ' (' + got[f].length + ' bytes)');
   }
@@ -809,7 +810,7 @@ async function selfUpdate() {
   if (!code.includes('server.listen') || !got['public/index.html'].toString('utf8').includes('</html>'))
     throw new Error('los archivos descargados están incompletos');
   try { new Function(code.replace(/^#!.*/, '')); } catch (e) { throw new Error('server.js nuevo tiene un error: ' + e.message); }
-  for (const f of UPDATE_FILES) {
+  for (const f of Object.keys(got)) {
     const dest = path.join(__dirname, f);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest + '.new', got[f]);
@@ -846,6 +847,18 @@ function restartSelf() {
     push('system', 'La actualización no pudo reiniciar el servidor. El chat sigue con la versión anterior.', { error: true });
   }, 500);
 }
+
+// ---------- Módulo profesional (pro.js) ----------
+// Backtest, calendario de noticias y demás herramientas de trading viven en pro.js para poder
+// actualizarlas sin tocar este archivo. Si pro.js falta o falla, el chat sigue funcionando igual.
+const summaryHooks = [], extraRoutes = [];
+setImmediate(() => {
+  try {
+    if (fs.existsSync(path.join(__dirname, 'pro.js')))
+      require('./pro.js')({ fs, path, DATA_DIR, MNQ_DIR, dayRows, addDays, etOf, nyNow, push, save, marketOpen, readBody,
+        getState: () => state, summaryHooks, route: (method, p, fn) => extraRoutes.push({ method, p, fn }) });
+  } catch (e) { console.error('pro.js:', e.message); push('system', 'No pude cargar las herramientas de trading (pro.js): ' + e.message, { error: true }); }
+});
 
 // ---------- HTTP ----------
 function readBody(req) {
@@ -986,6 +999,7 @@ const server = http.createServer(async (req, res) => {
       const text = data.who === 'claude' ? await askClaude(data.prompt) : await askChatGPT(data.prompt);
       return send(200, { text });
     }
+    for (const r of extraRoutes) if (r.method === req.method && r.p === url.pathname) return await r.fn(req, send, url);
   } catch (e) {
     return send(500, { error: e.message });
   }
