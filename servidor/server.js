@@ -122,7 +122,8 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 - Calcula tú mismo los niveles (PDH, PDL, ONH, ONL, rangos) a partir de data_get_ohlcv; no le pidas a Joany que agregue indicadores.
 - Si Joany pide VER el gráfico, escribe [captura] en tu mensaje: el servidor adjunta una foto y abre en su pantalla el gráfico en vivo, arriba del chat. Hazlo solo cuando lo pida.
 - No le pidas capturas a Joany. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
-- Los mensajes [Servidor (datos)] los genera el servidor en cada revisión: velas nuevas, precio, EMA 200, VWAP y niveles (PDH/PDL, ONH/ONL, ORH/ORL), guardados día a día en el servidor. ESTÁ EN PRUEBA: lee también tú el gráfico y di en una línea si sus números coinciden con los tuyos (precio, EMA 200, VWAP y cada nivel) o cuál no coincide y por cuánto.
+- Los mensajes [Servidor (datos)] los genera el servidor en cada revisión: velas nuevas, precio, EMA 200, VWAP y niveles (PDH/PDL, ONH/ONL, ORH/ORL), guardados día a día en el servidor. Úsalos en vez de pedir velas: NO llames a data_get_ohlcv si ya tienes ese mensaje, así el equipo no se queda sin uso del plan.
+- ESTÁ EN PRUEBA: compruébalo solo con quote_get y data_get_study_values (precio, EMA 200 y VWAP) y di en una línea si coinciden o cuál no y por cuánto.
 
 `;
 
@@ -191,9 +192,12 @@ TURNOS
 
 const seen = m => m.from !== 'system' || m.kind === 'datos';   // los agentes leen también los datos del servidor
 function promptFor(who, extraInstruction) {
+  const lastData = [...state.messages].reverse().find(m => m.kind === 'datos');
   const conv = state.messages.filter(seen).slice(-q().history).map(m => {
     const label = m.from === 'me' ? state.cfg.name : m.from === 'system' ? 'Servidor (datos)' : LABEL[m.from];
-    return `[${label}${m.from === who ? ' (tú)' : ''}]: ${m.text}${m.doc ? ' (actualizó el documento)' : ''}`;
+    // De los datos del servidor solo va completo el último: los anteriores ya no sirven y gastarían uso del plan.
+    const text = m.kind === 'datos' && m !== lastData ? m.text.split('\n')[0] + ' (resumen anterior, omitido)' : m.text;
+    return `[${label}${m.from === who ? ' (tú)' : ''}]: ${text}${m.doc ? ' (actualizó el documento)' : ''}`;
   }).join('\n\n');
   const firstHuman = state.messages.find(m => m.from === 'me');
   const older = firstHuman && !state.messages.filter(seen).slice(-q().history).includes(firstHuman)
@@ -375,7 +379,7 @@ async function schedulerTick() {
     if (firedKeys.has(key)) continue;
     firedKeys.add(key);
     if (firedKeys.size > 500) firedKeys.delete(firedKeys.values().next().value);
-    if (REVIEW_TIMES.includes(n.time)) await runReview(n);   // primero los datos del servidor, luego los agentes
+    if (reviewTimes().includes(n.time)) await runReview(n);   // primero los datos del servidor, luego los agentes
     push('me', s.text, { scheduled: true });
     runLoop(s.text, s.mode);
   }
@@ -482,7 +486,10 @@ const MNQ_SYMBOL = 'CME_MINI:MNQ1!';
 const MNQ_DIR = path.join(DATA_DIR, 'mnq');
 const BACKUP_DIR = path.join(DATA_DIR, 'respaldos');
 const MNQ_STATE = path.join(MNQ_DIR, 'estado.json');
-const REVIEW_TIMES = ['09:30', '10:15', '11:00', '16:05'];
+const BASE_REVIEWS = ['09:30', '10:15', '11:00', '16:05'];
+// El resumen del servidor llega a esas horas y a cualquier otra «revisión» activada en ⚙️ Ajustes.
+const reviewTimes = () => [...new Set(BASE_REVIEWS.concat((state.cfg.schedule || [])
+  .filter(s => s.on && /revisi/i.test(s.text)).map(s => s.time)))];
 fs.mkdirSync(MNQ_DIR, { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
@@ -745,7 +752,7 @@ const isReviewDay = n => !['Sat', 'Sun'].includes(n.weekday) && !(state.cfg.skip
 const collectKeys = new Set();
 async function collectorTick() {
   const n = nyNow();
-  if (REVIEW_TIMES.includes(n.time) && isReviewDay(n)) return runReview(n);
+  if (reviewTimes().includes(n.time) && isReviewDay(n)) return runReview(n);
   // Fuera de las revisiones guarda las velas en silencio cada 30 minutos mientras el mercado está abierto,
   // para no perder la noche (cada lectura del gráfico trae unas 700 velas).
   if ((n.time.endsWith(':00') || n.time.endsWith(':30') || n.time === '17:01') && (marketOpen(n) || n.time === '17:01')) {
