@@ -855,7 +855,7 @@ const summaryHooks = [], extraRoutes = [];
 setImmediate(() => {
   try {
     if (fs.existsSync(path.join(__dirname, 'pro.js')))
-      require('./pro.js')({ fs, path, DATA_DIR, MNQ_DIR, dayRows, addDays, etOf, nyNow, push, save, marketOpen, readBody,
+      require('./pro.js')({ fs, path, DATA_DIR, MNQ_DIR, dayRows, addDays, etOf, nyNow, push, save, marketOpen, readBody, collectMNQ, mnqSummary, runLoop, tvOn,
         getState: () => state, summaryHooks, route: (method, p, fn) => extraRoutes.push({ method, p, fn }) });
   } catch (e) { console.error('pro.js:', e.message); push('system', 'No pude cargar las herramientas de trading (pro.js): ' + e.message, { error: true }); }
 });
