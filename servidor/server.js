@@ -122,8 +122,9 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 - Calcula tú mismo los niveles (PDH, PDL, ONH, ONL, rangos) a partir de data_get_ohlcv; no le pidas a Joany que agregue indicadores.
 - Si Joany pide VER el gráfico, escribe [captura] en tu mensaje: el servidor adjunta una foto y abre en su pantalla el gráfico en vivo, arriba del chat. Hazlo solo cuando lo pida.
 - No le pidas capturas a Joany. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
-- Los mensajes [Servidor (datos)] los genera el servidor en cada revisión: velas nuevas, precio, EMA 200, VWAP y niveles (PDH/PDL, ONH/ONL, ORH/ORL), guardados día a día en el servidor. Úsalos en vez de pedir velas: NO llames a data_get_ohlcv si ya tienes ese mensaje, así el equipo no se queda sin uso del plan.
-- ESTÁ EN PRUEBA: compruébalo solo con quote_get y data_get_study_values (precio, EMA 200 y VWAP) y di en una línea si coinciden o cuál no y por cuánto.
+- Los mensajes [Servidor (datos)] los genera el servidor en cada revisión: precio, EMA 200, VWAP, niveles (PDH/PDL, ONH/ONL, ORH/ORL), la sesión de hoy en velas de 15 min y las velas nuevas de 1 min. Son tu punto de partida, no un límite.
+- El objetivo del equipo es GANAR operaciones. Mira el gráfico tú mismo todo lo que necesites para decidir bien (velas recientes, estructura, reacción en los niveles, indicadores) y evalúa qué puede pasar: escenario alcista y bajista, qué tendría que ocurrir para cada uno y si alguna de las reglas del documento da una operación. No repitas lecturas que ya tengas en el resumen.
+- ESTÁ EN PRUEBA: en cada revisión comprueba precio, EMA 200 y VWAP con quote_get y data_get_study_values y di en una línea si coinciden. Cuando el resumen diga «VERIFICACIÓN COMPLETA», lee además las velas con data_get_ohlcv, calcula tú cada nivel (PDH/PDL, ONH/ONL, ORH/ORL) y di uno por uno si coincide o por cuánto difiere.
 
 `;
 
@@ -694,6 +695,30 @@ async function mnqSummary(label) {
   if (L.or) lines.push(`• ORH ${fmtP(L.or.hi)} / ORL ${fmtP(L.or.lo)} — 09:30–09:44 · ${L.or.partial ? 'todavía se forma: vale desde 09:45' : 'vale desde 09:45'} · ${miss(L.or)}`);
   else lines.push('• ORH/ORL: se forma de 09:30 a 09:44 · vale desde 09:45');
 
+  // La sesión de hoy completa, resumida, para que el equipo no pierda la historia del día.
+  const rth = rangeRows(n.date, '09:30', n.date, '15:59').filter(r => r.ts <= last.ts);
+  if (rth.length) {
+    const hi = rth.reduce((a, r) => r.h > a.h ? r : a), lo = rth.reduce((a, r) => r.l < a.l ? r : a);
+    lines.push(`Sesión de hoy (desde 09:30): apertura ${fmtP(rth[0].o)} · máximo ${fmtP(hi.h)} (${hi.time}) · mínimo ${fmtP(lo.l)} (${lo.time}) · ${rth.length} velas`);
+    const prof = [];
+    for (const r of rth) {
+      const k = r.time.slice(0, 3) + String(Math.floor(+r.time.slice(3) / 15) * 15).padStart(2, '0');
+      const g = prof[prof.length - 1];
+      if (g && g.time === k) { g.h = Math.max(g.h, r.h); g.l = Math.min(g.l, r.l); g.c = r.c; g.v += r.v; }
+      else prof.push({ time: k, o: r.o, h: r.h, l: r.l, c: r.c, v: r.v });
+    }
+    if (prof.length > 1) {
+      lines.push('Sesión de hoy en velas de 15 min · hora apertura máximo mínimo cierre volumen:');
+      prof.forEach(r => lines.push(`${r.time} ${fmtP(r.o)} ${fmtP(r.h)} ${fmtP(r.l)} ${fmtP(r.c)} ${r.v}`));
+    }
+  }
+  // Prueba: una vez al día, en la primera revisión desde las 09:45, las IA comprueban todos los niveles.
+  let verified = prev.verified;
+  if (label === 'revisión' && n.time >= '09:45' && prev.verified !== n.date) {
+    lines.push('🔎 VERIFICACIÓN COMPLETA (prueba, una vez al día): Claude y ChatGPT, calculen cada nivel con data_get_ohlcv y digan si coincide.');
+    verified = n.date;
+  }
+
   // Solo las velas nuevas desde la revisión anterior (de hoy).
   const fresh = [];
   for (let i = prev.lastTs ? 4 : 0; i >= 0; i--) {
@@ -713,7 +738,7 @@ async function mnqSummary(label) {
     lines.push(`Velas nuevas desde la revisión anterior (${fresh.length}, en velas de ${unit}) · hora apertura máximo mínimo cierre volumen:`);
     list.forEach(r => lines.push(`${r.time} ${fmtP(r.o)} ${fmtP(r.h)} ${fmtP(r.l)} ${fmtP(r.c)} ${r.v}`));
   } else lines.push('Velas nuevas: ninguna desde la revisión anterior.');
-  writeMnqState({ lastTs: last.ts, lastVol: last.v, at: Date.now() });
+  writeMnqState({ lastTs: last.ts, lastVol: last.v, at: Date.now(), verified });
   return lines.join('\n');
 }
 
