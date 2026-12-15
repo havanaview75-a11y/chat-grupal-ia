@@ -122,6 +122,7 @@ Tienes acceso en vivo al gráfico de TradingView abierto en la computadora del e
 - Calcula tú mismo los niveles (PDH, PDL, ONH, ONL, rangos) a partir de data_get_ohlcv; no le pidas a Joany que agregue indicadores.
 - Si Joany pide VER el gráfico, escribe [captura] en tu mensaje: el servidor adjunta una foto y abre en su pantalla el gráfico en vivo, arriba del chat. Hazlo solo cuando lo pida.
 - No le pidas capturas a Joany. Verifica la EMA, el VWAP y otros indicadores con data_get_study_values; si no aparecen en el gráfico, calcúlalos con las velas y dilo.
+- Los mensajes [Servidor (datos)] los genera el servidor en cada revisión: velas nuevas, precio, EMA 200, VWAP y niveles (PDH/PDL, ONH/ONL, ORH/ORL), guardados día a día en el servidor. ESTÁ EN PRUEBA: lee también tú el gráfico y di en una línea si sus números coinciden con los tuyos (precio, EMA 200, VWAP y cada nivel) o cuál no coincide y por cuánto.
 
 `;
 
@@ -188,13 +189,14 @@ TURNOS
 - Responde en el idioma que use ${c.name}.`;
 }
 
+const seen = m => m.from !== 'system' || m.kind === 'datos';   // los agentes leen también los datos del servidor
 function promptFor(who, extraInstruction) {
-  const conv = state.messages.filter(m => m.from !== 'system').slice(-q().history).map(m => {
-    const label = m.from === 'me' ? state.cfg.name : LABEL[m.from];
+  const conv = state.messages.filter(seen).slice(-q().history).map(m => {
+    const label = m.from === 'me' ? state.cfg.name : m.from === 'system' ? 'Servidor (datos)' : LABEL[m.from];
     return `[${label}${m.from === who ? ' (tú)' : ''}]: ${m.text}${m.doc ? ' (actualizó el documento)' : ''}`;
   }).join('\n\n');
   const firstHuman = state.messages.find(m => m.from === 'me');
-  const older = firstHuman && !state.messages.filter(m => m.from !== 'system').slice(-q().history).includes(firstHuman)
+  const older = firstHuman && !state.messages.filter(seen).slice(-q().history).includes(firstHuman)
     ? `INDICACIÓN ORIGINAL DE ${state.cfg.name}: ${firstHuman.text}\n\n(Mensajes antiguos omitidos; el trabajo completo está en el documento.)\n\n` : '';
   return `${systemPrompt(who)}\n\n${older}CONVERSACIÓN DEL GRUPO HASTA AHORA:\n${conv || '(vacía)'}\n\n${extraInstruction || `Escribe ahora tu siguiente mensaje como ${LABEL[who]}: solo el mensaje, sin tu nombre delante.`}`;
 }
@@ -361,21 +363,24 @@ function nyNow() {
     .formatToParts(new Date()).forEach(x => p[x.type] = x.value);
   return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}`, weekday: p.weekday };
 }
-function schedulerTick() {
+async function schedulerTick() {
   const n = nyNow();
   if (n.weekday === 'Sat' || n.weekday === 'Sun') return;
   if ((state.cfg.skipDates || '').split(/[\s,;]+/).includes(n.date)) return;
-  (state.cfg.schedule || []).forEach((s, i) => {
-    if (!s.on || s.time !== n.time || !s.text) return;
+  const list = state.cfg.schedule || [];
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (!s.on || s.time !== n.time || !s.text) continue;
     const key = `${n.date} ${n.time} ${i}`;
-    if (firedKeys.has(key)) return;
+    if (firedKeys.has(key)) continue;
     firedKeys.add(key);
     if (firedKeys.size > 500) firedKeys.delete(firedKeys.values().next().value);
+    if (REVIEW_TIMES.includes(n.time)) await runReview(n);   // primero los datos del servidor, luego los agentes
     push('me', s.text, { scheduled: true });
     runLoop(s.text, s.mode);
-  });
+  }
 }
-setInterval(schedulerTick, 15 * 1000);
+setInterval(() => { schedulerTick().catch(e => console.error(e)); }, 15 * 1000);
 
 
 // ---------- Vigilante de TradingView ----------
@@ -468,6 +473,289 @@ async function captureChart() {
   files.slice(0, Math.max(0, files.length - 200)).forEach(f => { try { fs.unlinkSync(path.join(SHOTS, f)); } catch (e) {} });
   return '/shots/' + name;
 }
+
+// ---------- Recolector de velas MNQ (datos y niveles sin gastar tokens) ----------
+// Lee del gráfico de TradingView (solo lectura) las velas de 1 minuto, la EMA 200 y el VWAP,
+// las guarda por día en data/mnq/mnq_AAAA-MM-DD.csv sin duplicar, calcula los niveles y en cada
+// revisión manda un resumen corto al chat. A las 16:05 guarda una copia del documento del equipo.
+const MNQ_SYMBOL = 'CME_MINI:MNQ1!';
+const MNQ_DIR = path.join(DATA_DIR, 'mnq');
+const BACKUP_DIR = path.join(DATA_DIR, 'respaldos');
+const MNQ_STATE = path.join(MNQ_DIR, 'estado.json');
+const REVIEW_TIMES = ['09:30', '10:15', '11:00', '16:05'];
+fs.mkdirSync(MNQ_DIR, { recursive: true });
+fs.mkdirSync(BACKUP_DIR, { recursive: true });
+
+const READ_EXPR = `(() => {
+  const c = TradingViewApi.activeChart();
+  const m = TradingViewApi._activeChartWidgetWV.value()._chartWidget.model();
+  const bars = [];
+  m.mainSeries().bars().each((i, v) => { if (v && v[0] != null) bars.push([v[0], v[1], v[2], v[3], v[4], v[5]]); return false; });
+  const ind = {};
+  for (const d of m.model().dataSources()) {
+    let name = '';
+    try { const mi = d.metaInfo(); name = (mi.shortDescription || '') + '|' + (mi.description || ''); } catch (e) { continue; }
+    const key = /^VWAP\\|/.test(name) ? 'vwap' : /^EMA\\|/.test(name) ? 'ema' : null;
+    if (!key) continue;
+    let len = null;
+    try { const x = c.getStudyById(d.id()).getInputValues().find(z => z.id === 'in_0'); len = x && x.value; } catch (e) {}
+    if (key === 'ema' && len !== 200) continue;
+    const map = {};
+    try { d.data().each((i, v) => { if (v && v[1] != null) map[v[0]] = v[1]; return false; }); } catch (e) {}
+    ind[key] = map;
+  }
+  return JSON.stringify({ sym: c.symbol(), res: c.resolution(), bars, ind });
+})()`;
+
+const etFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit',
+  day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function etOf(ts) {                       // ts en segundos -> { date: 'AAAA-MM-DD', time: 'HH:MM' } en Nueva York
+  const p = {}; etFmt.formatToParts(new Date(ts * 1000)).forEach(x => p[x.type] = x.value);
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
+}
+function addDays(date, n) { const d = new Date(date + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+const mnqFile = date => path.join(MNQ_DIR, `mnq_${date}.csv`);
+const CSV_HEAD = 'hora_et,ts,open,high,low,close,volume,ema200,vwap';
+function loadDay(date) {                  // -> Map ts -> {time, ts, o, h, l, c, v, ema, vwap}
+  const rows = new Map();
+  try {
+    fs.readFileSync(mnqFile(date), 'utf8').split(/\r?\n/).slice(1).forEach(line => {
+      const f = line.split(','); if (f.length < 7 || !f[1]) return;
+      const num = x => x === '' || x === undefined ? null : +x;
+      rows.set(+f[1], { time: f[0], ts: +f[1], o: +f[2], h: +f[3], l: +f[4], c: +f[5], v: +f[6], ema: num(f[7]), vwap: num(f[8]) });
+    });
+  } catch (e) {}
+  return rows;
+}
+function saveDay(date, rows) {
+  const r4 = x => x == null ? '' : Math.round(x * 10000) / 10000;
+  const lines = [...rows.values()].sort((a, b) => a.ts - b.ts)
+    .map(r => [r.time, r.ts, r.o, r.h, r.l, r.c, r.v, r4(r.ema), r4(r.vwap)].join(','));
+  fs.writeFileSync(mnqFile(date) + '.tmp', CSV_HEAD + '\n' + lines.join('\n') + '\n');
+  fs.renameSync(mnqFile(date) + '.tmp', mnqFile(date));
+}
+const dayRows = date => [...loadDay(date).values()].sort((a, b) => a.ts - b.ts);
+
+async function readChartData() {
+  if (process.env.FAKE_TV_FILE) return JSON.parse(fs.readFileSync(process.env.FAKE_TV_FILE, 'utf8'));   // solo para pruebas
+  if (typeof WebSocket === 'undefined') throw new Error('Node es muy viejo');
+  let targets;
+  try { targets = await (await fetch(CDP + '/json', { signal: AbortSignal.timeout(4000) })).json(); }
+  catch (e) { throw new Error('TradingView no está abierto con el puerto de los agentes'); }
+  const tg = targets.find(x => x.type === 'page' && /\/chart/.test(x.url || '') && x.webSocketDebuggerUrl);
+  if (!tg) throw new Error('no encontré un gráfico abierto en TradingView');
+  const r = await cdpCall(tg.webSocketDebuggerUrl, 'Runtime.evaluate', { expression: READ_EXPR, returnByValue: true });
+  if (r.exceptionDetails) throw new Error('no pude leer las velas del gráfico');
+  return JSON.parse(r.result.value);
+}
+
+let collecting = null;
+function collectMNQ() {                   // guarda las velas cerradas que tenga cargadas el gráfico
+  if (collecting) return collecting;
+  collecting = (async () => {
+    const d = await readChartData();
+    if (d.sym !== MNQ_SYMBOL || String(d.res) !== '1')
+      throw new Error(`el gráfico está en ${d.sym} (${d.res}); para guardar velas debe estar en ${MNQ_SYMBOL} a 1 minuto`);
+    const nowS = Date.now() / 1000;
+    const closed = d.bars.filter(b => b[0] + 60 <= nowS);
+    const ema = (d.ind && d.ind.ema) || {}, vwap = (d.ind && d.ind.vwap) || {};
+    const byDay = {};
+    for (const b of closed) {
+      const et = etOf(b[0]);
+      (byDay[et.date] = byDay[et.date] || []).push({ time: et.time, ts: b[0], o: b[1], h: b[2], l: b[3], c: b[4], v: b[5],
+        ema: ema[b[0]] != null ? ema[b[0]] : null, vwap: vwap[b[0]] != null ? vwap[b[0]] : null });
+    }
+    let added = 0;
+    for (const date in byDay) {
+      const rows = loadDay(date);
+      for (const r of byDay[date]) {
+        const old = rows.get(r.ts);
+        if (!old) added++;
+        rows.set(r.ts, Object.assign({}, old, r, { ema: r.ema != null ? r.ema : old && old.ema, vwap: r.vwap != null ? r.vwap : old && old.vwap }));
+      }
+      saveDay(date, rows);
+    }
+    return { read: closed.length, added, last: closed[closed.length - 1] };
+  })().finally(() => { collecting = null; });
+  return collecting;
+}
+
+// Rango de velas entre dos momentos ET (incluidos) que pueden caer en días distintos.
+function rangeRows(fromDate, fromTime, toDate, toTime) {
+  const out = [];
+  for (let d = fromDate; d <= toDate; d = addDays(d, 1))
+    for (const r of dayRows(d)) {
+      if (d === fromDate && r.time < fromTime) continue;
+      if (d === toDate && r.time > toTime) continue;
+      out.push(r);
+    }
+  return out;
+}
+function minutesBetween(fromDate, fromTime, toDate, toTime) {
+  const m = t => +t.slice(0, 2) * 60 + +t.slice(3);
+  const days = Math.round((new Date(toDate + 'T12:00:00Z') - new Date(fromDate + 'T12:00:00Z')) / 864e5);
+  return days * 1440 + m(toTime) - m(fromTime) + 1;
+}
+function levelOf(rows, expected) {
+  if (!rows.length) return null;
+  return { hi: Math.max(...rows.map(r => r.h)), lo: Math.min(...rows.map(r => r.l)), n: rows.length, missing: Math.max(0, expected - rows.length) };
+}
+const fmtP = x => x == null ? '—' : (Math.round(x * 100) / 100).toString();
+const shortD = d => d.slice(5);
+
+function computeLevels(today, nowTime) {
+  const L = {};
+  // PDH/PDL: sesión 09:30–15:59 del último día anterior con velas.
+  for (let i = 1; i <= 7; i++) {
+    const p = addDays(today, -i);
+    const rows = rangeRows(p, '09:30', p, '15:59');
+    if (rows.length) { L.pd = Object.assign(levelOf(rows, 390), { date: p }); break; }
+  }
+  // ONH/ONL: 18:00 del día anterior a 09:29 de hoy.
+  const y = addDays(today, -1);
+  const onEnd = nowTime < '09:30' ? nowTime : '09:29';
+  const on = rangeRows(y, '18:00', today, onEnd);
+  L.on = levelOf(on, minutesBetween(y, '18:00', today, onEnd));
+  if (L.on) L.on.partial = nowTime < '09:30';
+  // ORH/ORL: 09:30–09:44, válidos desde 09:45.
+  if (nowTime >= '09:31') {
+    const orEnd = nowTime < '09:45' ? nowTime : '09:44';
+    L.or = levelOf(rangeRows(today, '09:30', today, orEnd), minutesBetween(today, '09:30', today, orEnd));
+    if (L.or) L.or.partial = nowTime < '09:45';
+  }
+  return L;
+}
+
+// Comprobación propia de la EMA 200 y del VWAP de sesión (desde las 18:00 ET) con las velas guardadas.
+function checkIndicators(today, last) {
+  const out = {};
+  const hist = [];
+  for (let i = 4; i >= 0; i--) hist.push(...dayRows(addDays(today, -i)));
+  const upto = hist.filter(r => r.ts <= last.ts);
+  if (upto.length >= 1000) {
+    const a = 2 / 201; let e = upto[0].c;
+    for (let i = 1; i < upto.length; i++) e = a * upto[i].c + (1 - a) * e;
+    out.ema = e;
+  }
+  const lastEt = etOf(last.ts);
+  const sesDate = lastEt.time >= '18:00' ? lastEt.date : addDays(lastEt.date, -1);
+  const ses = rangeRows(sesDate, '18:00', lastEt.date, lastEt.time);
+  const expected = minutesBetween(sesDate, '18:00', lastEt.date, lastEt.time);
+  let pv = 0, v = 0; for (const r of ses) { pv += (r.h + r.l + r.c) / 3 * r.v; v += r.v; }
+  out.vwap = v ? pv / v : null;
+  out.vwapMissing = Math.max(0, expected - ses.length);
+  return out;
+}
+function cmpLine(name, tv, mine, note) {
+  if (tv == null) return `${name}: ${fmtP(mine)} (calculado; no lo encontré en el gráfico)`;
+  if (mine == null) return `${name}: ${fmtP(tv)}${note ? ' · ' + note : ''}`;
+  const ok = Math.abs(tv - mine) <= 0.5;
+  return `${name}: ${fmtP(tv)} · cálculo propio ${fmtP(mine)} ${ok ? '✔' : '⚠ no coincide'}`;
+}
+
+function readMnqState() { try { return JSON.parse(fs.readFileSync(MNQ_STATE, 'utf8')); } catch (e) { return {}; } }
+function writeMnqState(s) { try { fs.writeFileSync(MNQ_STATE, JSON.stringify(s)); } catch (e) {} }
+
+async function mnqSummary(label) {
+  const n = nyNow();
+  let col, err = '';
+  try { col = await collectMNQ(); } catch (e) { err = e.message; }
+  const lastToday = dayRows(n.date).pop();
+  let last = lastToday;
+  for (let i = 1; !last && i <= 4; i++) last = dayRows(addDays(n.date, -i)).pop();
+  const lines = [`📊 Datos del servidor · ${label} ${n.time} ET (prueba: compárenlo con su propia lectura)`];
+  if (err) lines.push(`⚠️ No pude leer el gráfico ahora: ${err}. Uso lo último guardado.`);
+  if (!last) { lines.push('Todavía no hay velas guardadas.'); return lines.join('\n'); }
+  const prev = readMnqState();
+  const lastEt = etOf(last.ts);
+  const ageMin = Math.round((Date.now() / 1000 - (last.ts + 60)) / 60);
+  if (!err && prev.lastTs === last.ts && prev.lastVol === last.v) lines.push('⚠️ Gráfico congelado: la última vela y su volumen son iguales que en la revisión anterior.');
+  else if (!err && marketOpen(n) && ageMin > 3) lines.push(`⚠️ Gráfico congelado: la última vela cerrada es de hace ${ageMin} min.`);
+  lines.push(`Última vela cerrada: ${lastEt.date === n.date ? '' : shortD(lastEt.date) + ' '}${lastEt.time} · Precio ${fmtP(last.c)}`);
+  const chk = checkIndicators(n.date, last);
+  lines.push(cmpLine('EMA 200', last.ema, chk.ema, 'faltan velas guardadas para comprobarla'));
+  const vw = cmpLine('VWAP', last.vwap, chk.vwapMissing > 30 ? null : chk.vwap, `no comprobado: faltan ${chk.vwapMissing} velas desde las 18:00`);
+  lines.push(vw + (chk.vwapMissing && chk.vwapMissing <= 30 ? ` (sin ${chk.vwapMissing} velas de la sesión, que tampoco tiene el gráfico)` : ''));
+
+  const L = computeLevels(n.date, n.time);
+  const miss = x => x.missing ? `⚠ faltan ${x.missing} velas` : 'completo';
+  lines.push('Niveles:');
+  lines.push(L.pd ? `• PDH ${fmtP(L.pd.hi)} / PDL ${fmtP(L.pd.lo)} — ${shortD(L.pd.date)} 09:30–15:59 · vale desde ${shortD(L.pd.date)} 16:00 · ${miss(L.pd)}`
+                  : '• PDH/PDL: sin velas guardadas de la sesión anterior');
+  lines.push(L.on ? `• ONH ${fmtP(L.on.hi)} / ONL ${fmtP(L.on.lo)} — ${shortD(addDays(n.date, -1))} 18:00 → ${L.on.partial ? n.time + ' (se sigue formando)' : '09:29'} · vale desde 09:30 · ${miss(L.on)}`
+                  : '• ONH/ONL: sin velas guardadas de la noche');
+  if (L.or) lines.push(`• ORH ${fmtP(L.or.hi)} / ORL ${fmtP(L.or.lo)} — 09:30–09:44 · ${L.or.partial ? 'todavía se forma: vale desde 09:45' : 'vale desde 09:45'} · ${miss(L.or)}`);
+  else lines.push('• ORH/ORL: se forma de 09:30 a 09:44 · vale desde 09:45');
+
+  // Solo las velas nuevas desde la revisión anterior (de hoy).
+  const fresh = [];
+  for (let i = prev.lastTs ? 4 : 0; i >= 0; i--) {
+    const d = addDays(n.date, -i);
+    dayRows(d).forEach(r => { if (r.ts > (prev.lastTs || 0) && r.ts <= last.ts) fresh.push(Object.assign({}, r, { day: d })); });
+  }
+  if (fresh.length) {
+    const step = fresh.length <= 60 ? 1 : fresh.length <= 300 ? 5 : 15;   // muchas velas: se agrupan
+    const list = [];
+    for (const r of fresh) {
+      const k = (r.day !== n.date ? shortD(r.day) + ' ' : '') + r.time.slice(0, 3) + String(Math.floor(+r.time.slice(3) / step) * step).padStart(2, '0');
+      const g = list[list.length - 1];
+      if (g && g.time === k) { g.h = Math.max(g.h, r.h); g.l = Math.min(g.l, r.l); g.c = r.c; g.v += r.v; }
+      else list.push({ time: k, o: r.o, h: r.h, l: r.l, c: r.c, v: r.v });
+    }
+    const unit = step + ' min';
+    lines.push(`Velas nuevas desde la revisión anterior (${fresh.length}, en velas de ${unit}) · hora apertura máximo mínimo cierre volumen:`);
+    list.forEach(r => lines.push(`${r.time} ${fmtP(r.o)} ${fmtP(r.h)} ${fmtP(r.l)} ${fmtP(r.c)} ${r.v}`));
+  } else lines.push('Velas nuevas: ninguna desde la revisión anterior.');
+  writeMnqState({ lastTs: last.ts, lastVol: last.v, at: Date.now() });
+  return lines.join('\n');
+}
+
+function backupDoc(date) {
+  const f = path.join(BACKUP_DIR, `documento_${date}.md`);
+  const head = `<!-- Copia del documento del equipo · ${date} 16:05 ET · última edición: ${state.doc.by || '—'} ${state.doc.t ? new Date(state.doc.t).toISOString() : ''} -->\n\n`;
+  fs.writeFileSync(f, head + (state.doc.text || '(vacío)'));
+  return f;
+}
+
+function marketOpen(n) {                  // CME: domingo 18:00 a viernes 17:00 ET (pausa diaria 17:00–18:00)
+  const t = n.time;
+  if (n.weekday === 'Sat') return false;
+  if (n.weekday === 'Sun') return t >= '18:00';
+  if (n.weekday === 'Fri') return t < '17:00';
+  return t < '17:00' || t >= '18:00';
+}
+const reviewRuns = new Map();
+function runReview(n) {                   // una sola vez por revisión, aunque la pidan dos relojes
+  const key = n.date + ' ' + n.time;
+  if (!reviewRuns.has(key)) {
+    reviewRuns.set(key, (async () => {
+      if (!tvOn() && !process.env.FAKE_TV_FILE) return;
+      try { push('system', await mnqSummary('revisión'), { kind: 'datos' }); }
+      catch (e) { push('system', 'Datos del servidor: ' + e.message, { error: true }); }
+      if (n.time === '16:05') {
+        try { const f = backupDoc(n.date); push('system', `💾 Copia del documento del equipo guardada (${path.basename(f)}).`); }
+        catch (e) { push('system', 'No pude guardar la copia del documento: ' + e.message, { error: true }); }
+      }
+    })());
+    if (reviewRuns.size > 50) reviewRuns.delete(reviewRuns.keys().next().value);
+  }
+  return reviewRuns.get(key);
+}
+const isReviewDay = n => !['Sat', 'Sun'].includes(n.weekday) && !(state.cfg.skipDates || '').split(/[\s,;]+/).includes(n.date);
+const collectKeys = new Set();
+async function collectorTick() {
+  const n = nyNow();
+  if (REVIEW_TIMES.includes(n.time) && isReviewDay(n)) return runReview(n);
+  // Fuera de las revisiones guarda las velas en silencio cada 30 minutos mientras el mercado está abierto,
+  // para no perder la noche (cada lectura del gráfico trae unas 700 velas).
+  if ((n.time.endsWith(':00') || n.time.endsWith(':30') || n.time === '17:01') && (marketOpen(n) || n.time === '17:01')) {
+    const key = n.date + ' ' + n.time;
+    if (collectKeys.has(key) || !tvOn()) return;
+    collectKeys.add(key); if (collectKeys.size > 200) collectKeys.delete(collectKeys.values().next().value);
+    try { await collectMNQ(); } catch (e) { console.error('Recolector MNQ:', e.message); }
+  }
+}
+setInterval(() => { collectorTick().catch(() => {}); }, 15 * 1000);
 
 // ---------- Actualización desde el teléfono ----------
 const RAW = process.env.UPDATE_RAW || 'https://raw.githubusercontent.com/havanaview75-a11y/chat-grupal-ia/main/servidor/';
@@ -642,6 +930,18 @@ const server = http.createServer(async (req, res) => {
         push('system', 'No pude actualizar: ' + e.message + '. El chat sigue con la versión actual.', { error: true });
       });
       return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/collect') {          // prueba manual del recolector
+      const b = await readBody(req);
+      try {
+        if (b.summary) { const t = await mnqSummary('lectura manual'); if (b.post) push('system', t, { kind: 'datos' }); return send(200, t, 'text/plain'); }
+        return send(200, await collectMNQ());
+      } catch (e) { return send(500, { error: e.message }); }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/mnq') {
+      const f = url.searchParams.get('f');
+      if (f && /^(mnq_\d{4}-\d{2}-\d{2}\.csv)$/.test(f) && fs.existsSync(path.join(MNQ_DIR, f))) return send(200, fs.readFileSync(path.join(MNQ_DIR, f), 'utf8'), 'text/plain');
+      return send(200, fs.readdirSync(MNQ_DIR).filter(x => x.endsWith('.csv')).sort());
     }
     if (req.method === 'GET' && url.pathname === '/api/update-log') {
       try { return send(200, fs.readFileSync(path.join(DATA_DIR, 'update.log'), 'utf8'), 'text/plain'); }
